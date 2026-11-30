@@ -145,7 +145,7 @@ pub(crate) async fn run(
         &selection_window,
         &textbox_window,
         &capture_toolbar,
-        state,
+        state.clone(),
         http_client,
         hotkey_state.clone(),
         esc_hotkey,
@@ -165,6 +165,7 @@ pub(crate) async fn run(
         &capture_toolbar,
         &capture_frame_window,
         &shortcut_window,
+        state,
         recorder_slot.clone(),
         &recording_border_window,
     );

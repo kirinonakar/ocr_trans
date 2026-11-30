@@ -49,11 +49,15 @@ pub(crate) fn register_callbacks(main: &MainWindow, about: &AboutWindow) {
         let about_weak = about_weak.clone();
         slint::Timer::single_shot(Duration::from_millis(1), move || {
             if let Some(about) = about_weak.upgrade() {
-                let _ = about.hide();
+                let _ = crate::win_utils::hide_window_and_release_surface(about.window());
             }
         });
     });
-    about
-        .window()
-        .on_close_requested(|| slint::CloseRequestResponse::HideWindow);
+    let about_weak = about.as_weak();
+    about.window().on_close_requested(move || {
+        if let Some(about) = about_weak.upgrade() {
+            about.invoke_close_clicked();
+        }
+        slint::CloseRequestResponse::KeepWindowShown
+    });
 }

@@ -102,14 +102,18 @@ pub(crate) fn register_callbacks(
         let window_weak = shortcut_weak_close.clone();
         slint::Timer::single_shot(Duration::from_millis(1), move || {
             if let Some(window) = window_weak.upgrade() {
-                let _ = window.hide();
+                let _ = crate::win_utils::hide_window_and_release_surface(window.window());
             }
         });
     });
 
-    shortcut_window
-        .window()
-        .on_close_requested(|| slint::CloseRequestResponse::HideWindow);
+    let window = shortcut_window.as_weak();
+    shortcut_window.window().on_close_requested(move || {
+        if let Some(window) = window.upgrade() {
+            window.invoke_close_clicked();
+        }
+        slint::CloseRequestResponse::KeepWindowShown
+    });
 }
 
 /// Refresh the labels independently of the tooltip descriptions (including color/ruler results).

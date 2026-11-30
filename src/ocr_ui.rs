@@ -128,7 +128,7 @@ pub(crate) fn register_callbacks(
                     }
                 });
             } else {
-                let _ = overlay.hide();
+                let _ = win_utils::hide_window_and_release_surface(overlay.window());
             }
         }
     });
@@ -180,7 +180,7 @@ pub(crate) fn register_callbacks(
             } else {
                 overlay.set_hide_text(false);
                 overlay.set_is_textbox_mode(false);
-                let _ = textbox.hide();
+                let _ = win_utils::hide_window_and_release_surface(textbox.window());
             }
             if let Some(toolbar) = toolbar_weak_style.upgrade() {
                 toolbar.set_textbox_visible(textbox.window().is_visible());
@@ -229,9 +229,12 @@ pub(crate) fn register_callbacks(
     let textbox_weak_tb_close = textbox_window.as_weak();
     let state_tb_close = state.clone();
     textbox_window.on_close_clicked(move || {
-        if let Some(textbox) = textbox_weak_tb_close.upgrade() {
-            let _ = textbox.hide();
-        }
+        let textbox = textbox_weak_tb_close.clone();
+        slint::Timer::single_shot(Duration::from_millis(1), move || {
+            if let Some(textbox) = textbox.upgrade() {
+                let _ = win_utils::hide_window_and_release_surface(textbox.window());
+            }
+        });
         if let Some(toolbar) = toolbar_weak_tb_close.upgrade() {
             toolbar.set_textbox_visible(false);
         }
@@ -273,7 +276,7 @@ pub(crate) fn register_callbacks(
         if let Some(textbox) = textbox_weak_native_close.upgrade() {
             textbox.invoke_close_clicked();
         }
-        slint::CloseRequestResponse::HideWindow
+        slint::CloseRequestResponse::KeepWindowShown
     });
 
     // Close Clicked Callback
@@ -290,7 +293,12 @@ pub(crate) fn register_callbacks(
         drop(s);
         main.set_is_running(false);
         main.set_overlay_visible(false);
-        overlay.hide().unwrap();
+        let overlay = overlay.as_weak();
+        slint::Timer::single_shot(Duration::from_millis(1), move || {
+            if let Some(overlay) = overlay.upgrade() {
+                let _ = win_utils::hide_window_and_release_surface(overlay.window());
+            }
+        });
     });
 
     // Start/Stop Callback
@@ -378,7 +386,7 @@ pub(crate) fn register_callbacks(
             main.set_is_running(false);
             main.set_overlay_visible(false);
             if let Some(overlay) = overlay_weak_for_stop.upgrade() {
-                overlay.hide().unwrap();
+                let _ = win_utils::hide_window_and_release_surface(overlay.window());
             }
         }
     });
@@ -415,7 +423,7 @@ pub(crate) fn register_callbacks(
                 main.set_is_running(false);
             }
             if let Some(overlay) = overlay_weak.upgrade() {
-                let _ = overlay.hide();
+                let _ = win_utils::hide_window_and_release_surface(overlay.window());
                 overlay.set_translated_text("".into());
                 overlay.set_show_text(false);
             }

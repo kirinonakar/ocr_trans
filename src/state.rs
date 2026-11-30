@@ -29,6 +29,8 @@ pub(crate) struct AppState {
     pub(crate) selection_screenshot: Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>,
     pub(crate) pending_selection: Option<SelectionPurpose>,
     pub(crate) selection_restore_toolbar: bool,
+    pub(crate) toolbar_jobs: usize,
+    pub(crate) last_toolbar_job_finished: Option<Instant>,
     pub(crate) scroll_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub(crate) recording: bool,
     pub(crate) recording_paused: bool,

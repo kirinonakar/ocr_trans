@@ -2,11 +2,15 @@
 //! messages before the UI starts and then shares the Slint thread's Winit event loop.
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use windows::core::{w, PCWSTR};
+use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
-use windows::Win32::System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW};
+use windows::Win32::System::{
+    LibraryLoader::GetModuleHandleW,
+    ProcessStatus::K32EmptyWorkingSet,
+    Threading::{CreateMutexW, GetCurrentProcess, GetCurrentThreadId},
+};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -418,7 +422,54 @@ use crate::{
 use slint::ComponentHandle;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const TRAY_IDLE_DELAY: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct TrayIdleMemory {
+    idle_since: Option<Instant>,
+    trimmed: bool,
+}
+
+impl TrayIdleMemory {
+    fn should_trim(&mut self, idle: bool, now: Instant, last_job: Option<Instant>) -> bool {
+        if !idle {
+            *self = Self::default();
+            return false;
+        }
+        if self.idle_since.zip(last_job).is_some_and(|(idle, job)| job > idle) {
+            *self = Self::default();
+        }
+        if self.trimmed || now.duration_since(*self.idle_since.get_or_insert(now)) < TRAY_IDLE_DELAY
+        {
+            return false;
+        }
+        self.trimmed = true;
+        true
+    }
+}
+
+fn any_native_window_visible() -> bool {
+    unsafe extern "system" fn visit(hwnd: HWND, found: LPARAM) -> BOOL {
+        if IsWindowVisible(hwnd).as_bool() {
+            *(found.0 as *mut bool) = true;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    let mut found = false;
+    // Include secondary windows and native dialogs owned by the UI thread.
+    unsafe {
+        let _ = EnumThreadWindows(
+            GetCurrentThreadId(),
+            Some(visit),
+            LPARAM(&mut found as *mut bool as isize),
+        );
+    }
+    found
+}
 
 fn focus_window(window: &slint::Window) {
     use i_slint_backend_winit::WinitWindowAccessor;
@@ -452,7 +503,7 @@ fn hide_control_windows(
         let _ = hide_window_and_release_surface(frame.window());
     }
     if let Some(shortcuts) = shortcuts.upgrade() {
-        let _ = shortcuts.hide();
+        let _ = hide_window_and_release_surface(shortcuts.window());
     }
 }
 
@@ -483,6 +534,7 @@ pub(crate) fn register_callbacks(
     toolbar: &CaptureToolbarWindow,
     frame: &CaptureFrameWindow,
     shortcuts: &ShortcutSettingsWindow,
+    state: Arc<Mutex<crate::state::AppState>>,
     recorder: Arc<Mutex<Option<crate::capture::ScreenRecorder>>>,
     border: &RecordingBorderWindow,
 ) -> slint::Timer {
@@ -555,6 +607,8 @@ pub(crate) fn register_callbacks(
     let close_frame = frame.as_weak();
     let close_shortcuts = shortcuts.as_weak();
     let close_host = host.clone();
+    let just_closed = Rc::new(Cell::new(false));
+    let mark_closed = just_closed.clone();
     let close_recorder = recorder.clone();
     let close_border = border.as_weak();
     let close: Rc<dyn Fn(&str)> = Rc::new(move |mode| {
@@ -579,8 +633,10 @@ pub(crate) fn register_callbacks(
             close_shortcuts.clone(),
         );
         // Do not change native windows while Winit is dispatching the close/button event.
+        let mark_closed = mark_closed.clone();
         slint::Timer::single_shot(Duration::from_millis(1), move || {
             hide_control_windows(&main, &toolbar, &frame, &shortcuts);
+            mark_closed.set(true);
         });
     });
     let main_close = close.clone();
@@ -601,11 +657,40 @@ pub(crate) fn register_callbacks(
     let shortcuts = shortcuts.as_weak();
     let border = border.as_weak();
     let timer = slint::Timer::default();
+    let mut idle_memory = TrayIdleMemory::default();
+    let mut next_memory_check = Instant::now();
     timer.start(
         slint::TimerMode::Repeated,
         Duration::from_millis(50),
         move || {
-            for action in host.take_actions() {
+            let actions = host.take_actions();
+            let now = Instant::now();
+            let closed = just_closed.replace(false);
+            if !actions.is_empty() || closed {
+                idle_memory = TrayIdleMemory::default();
+            } else if now >= next_memory_check {
+                next_memory_check = now + Duration::from_secs(1);
+                let (busy, last_job) = {
+                    let state = state.lock().unwrap();
+                    (
+                        state.is_running
+                            || state.recording
+                            || state.pending_selection.is_some()
+                            || state.scroll_cancel.is_some()
+                            || state.toolbar_jobs > 0,
+                        state.last_toolbar_job_finished,
+                    )
+                };
+                let idle = host.state.tray_added.get() && !busy && !any_native_window_visible();
+                if idle_memory.should_trim(idle, now, last_job) {
+                    // Give unused resident pages back to Windows once per idle period.
+                    // The tray broker, hotkey registrations and session state stay alive.
+                    if let Err(error) = unsafe { K32EmptyWorkingSet(GetCurrentProcess()).ok() } {
+                        log::debug!("Unable to trim the tray working set: {error}");
+                    }
+                }
+            }
+            for action in actions {
                 let Some(main) = main.upgrade() else {
                     continue;
                 };
@@ -840,5 +925,20 @@ mod tests {
         host.state.actions.borrow_mut().push_back(Action::Exit);
         assert!(!host.wait_in_tray().unwrap());
         assert!(host.take_actions().is_empty());
+    }
+
+    #[test]
+    fn trims_once_after_sustained_idle_and_rearms_after_activity() {
+        let mut memory = TrayIdleMemory::default();
+        let start = Instant::now();
+        let delay = TRAY_IDLE_DELAY;
+        assert!(!memory.should_trim(true, start, None));
+        assert!(!memory.should_trim(false, start + delay, None));
+        assert!(!memory.should_trim(true, start + delay * 2, None));
+        assert!(memory.should_trim(true, start + delay * 3, None));
+        assert!(!memory.should_trim(true, start + delay * 4, None));
+        let finished = Some(start + delay * 4 + Duration::from_millis(1));
+        assert!(!memory.should_trim(true, start + delay * 5, finished));
+        assert!(memory.should_trim(true, start + delay * 6, finished));
     }
 }

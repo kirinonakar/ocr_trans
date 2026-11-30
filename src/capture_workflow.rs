@@ -326,18 +326,16 @@ pub(crate) fn start_overlay_topmost_guard(
         slint::TimerMode::Repeated,
         Duration::from_millis(500),
         move || {
-            if !win_utils::foreground_app_is_fullscreen() {
+            let overlay = overlay.upgrade().filter(|window| window.window().is_visible());
+            let textbox = textbox.upgrade().filter(|window| window.window().is_visible());
+            if (overlay.is_none() && textbox.is_none()) || !win_utils::foreground_app_is_fullscreen() {
                 return;
             }
-            if let Some(overlay) = overlay.upgrade() {
-                if overlay.window().is_visible() {
-                    reassert_topmost(overlay.window());
-                }
+            if let Some(overlay) = overlay {
+                reassert_topmost(overlay.window());
             }
-            if let Some(textbox) = textbox.upgrade() {
-                if textbox.window().is_visible() {
-                    reassert_topmost(textbox.window());
-                }
+            if let Some(textbox) = textbox {
+                reassert_topmost(textbox.window());
             }
         },
     );
@@ -601,6 +599,7 @@ pub(crate) fn position_capture_toolbar(toolbar: &CaptureToolbarWindow) {
 }
 
 pub(crate) fn show_capture_toolbar_at_top_center(toolbar: &CaptureToolbarWindow) -> bool {
+    crate::startup::initialize_capture_languages(toolbar);
     // Position before showing to avoid a visible jump, then repeat once the native window has
     // a monitor scale so the final location is exactly centered on the top edge.
     toolbar.set_active_tooltip(String::new().into());
@@ -1066,6 +1065,16 @@ pub(crate) async fn run_toolbar_action(
     let Some(toolbar) = toolbar.upgrade() else {
         return;
     };
+    struct ToolbarJob(Arc<Mutex<AppState>>);
+    impl Drop for ToolbarJob {
+        fn drop(&mut self) {
+            let mut state = self.0.lock().unwrap();
+            state.toolbar_jobs -= 1;
+            state.last_toolbar_job_finished = Some(Instant::now());
+        }
+    }
+    state.lock().unwrap().toolbar_jobs += 1;
+    let _job = ToolbarJob(state.clone());
     let show_progress_tooltip = matches!(
         action,
         SelectionPurpose::OcrTranslate | SelectionPurpose::Vlm
@@ -1172,7 +1181,7 @@ pub(crate) async fn run_toolbar_action(
                         Ok(recorder) => recorder,
                         Err(error) => {
                             if let Some(border) = recording_border_window.as_ref() {
-                                let _ = border.hide();
+                                let _ = win_utils::hide_window_and_release_surface(border.window());
                             }
                             return Err(error);
                         }
@@ -1232,6 +1241,8 @@ pub(crate) async fn run_toolbar_action(
                     ));
                 }
 
+                // A tray shortcut can perform OCR before the capture toolbar has been shown.
+                crate::startup::initialize_capture_languages(&toolbar);
                 let language = toolbar.get_ocr_language_tag().to_string();
                 if language.is_empty() {
                     anyhow::bail!("No Windows OCR language pack is installed");
@@ -1316,7 +1327,7 @@ pub(crate) async fn run_toolbar_action(
     if action == SelectionPurpose::Record {
         if let Err(error) = result {
             if let Some(border) = recording_border_window.as_ref() {
-                let _ = border.hide();
+                let _ = win_utils::hide_window_and_release_surface(border.window());
             }
             toolbar.set_recording(false);
             set_capture_toolbar_status(&toolbar, format!("Error: {error}"));

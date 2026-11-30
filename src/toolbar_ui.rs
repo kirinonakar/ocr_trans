@@ -291,7 +291,7 @@ pub(crate) fn register_callbacks(
                     );
                 }
             } else {
-                let _ = frame.hide();
+                let _ = win_utils::hide_window_and_release_surface(frame.window());
             }
         });
     });
@@ -409,7 +409,7 @@ pub(crate) fn register_callbacks(
                     return;
                 }
             };
-            let _ = frame.hide();
+            let _ = win_utils::hide_window_and_release_surface(frame.window());
             let spawn_result = slint::spawn_local(run_toolbar_action(
                 SelectionPurpose::Record,
                 rect,
@@ -460,7 +460,7 @@ pub(crate) fn register_callbacks(
         let frame_weak = frame_weak_close.clone();
         slint::Timer::single_shot(Duration::from_millis(1), move || {
             if let Some(frame) = frame_weak.upgrade() {
-                let _ = frame.hide();
+                let _ = win_utils::hide_window_and_release_surface(frame.window());
             }
         });
     });
@@ -707,7 +707,7 @@ pub(crate) fn register_callbacks(
             return;
         }
         if let Some(border) = recording_border_stop_recording.upgrade() {
-            let _ = border.hide();
+            let _ = win_utils::hide_window_and_release_surface(border.window());
         }
         toolbar.set_recording(false);
         toolbar.set_recording_paused(false);

@@ -628,7 +628,8 @@ impl WindowMagnifier {
         self.reset_quality();
         self.capture_rect.set(None);
         self.window.set_source_available(false);
-        let _ = self.window.hide();
+        self.movement_guard.borrow_mut().take();
+        let _ = win_utils::hide_window_and_release_surface(self.window.window());
     }
 
     fn close_if_source_closed(&self) -> bool {

@@ -10,40 +10,29 @@ pub(crate) struct StartupState {
     pub(crate) dark_theme: bool,
 }
 
-pub(crate) fn initialize_ui(
-    main_window: &MainWindow,
-    textbox_window: &TextboxWindow,
-    capture_toolbar: &CaptureToolbarWindow,
-    http_client: &reqwest::Client,
-) -> StartupState {
-    // Setup initial window states
-    sync_ocr_window_size(&main_window);
-    textbox_window
-        .window()
-        .set_size(slint::LogicalSize::new(600.0, 200.0));
-    capture_toolbar
-        .window()
-        .set_size(slint::LogicalSize::new(CAPTURE_TOOLBAR_WIDTH, 48.0));
-    let mut initial_settings = load_app_settings();
-    main_window.set_skip_empty_ocr(initial_settings.skip_empty_ocr);
-    main_window.set_translation_glossary(initial_settings.translation_glossary.clone().into());
+pub(crate) fn initialize_capture_languages(capture_toolbar: &CaptureToolbarWindow) {
+    use slint::Model;
+
+    if capture_toolbar.get_ocr_language_options().row_count() != 0 {
+        return;
+    }
     // Windows OCR is enumerated on a worker thread: the `windows` crate initializes the caller
     // into the MTA, which makes Winit's later `OleInitialize` on the main thread fail.
-    let language_menu = match std::thread::spawn({
-        let saved_language = initial_settings.ocr_language.clone();
-        move || crate::ocr::installed_language_menu(&saved_language)
+    let saved_language = continuous_ocr_settings().0;
+    let language_menu = match std::thread::spawn(move || {
+        crate::ocr::installed_language_menu(&saved_language)
     })
     .join()
     {
         Ok(Ok(menu)) => menu,
         Ok(Err(error)) => {
             log::warn!("Unable to initialize OCR languages: {error:#}");
-            Default::default()
+            return;
         }
         Err(_) => {
             // Join errors are recoverable only in unwind builds; release panics abort.
             log::warn!("The OCR language worker panicked");
-            Default::default()
+            return;
         }
     };
     let language_options: Vec<slint::SharedString> = language_menu
@@ -61,6 +50,25 @@ pub(crate) fn initialize_ui(
     capture_toolbar
         .set_ocr_language_tags(std::rc::Rc::new(slint::VecModel::from(language_tags)).into());
     capture_toolbar.set_ocr_language_index(language_menu.selected.map_or(-1, |index| index as i32));
+}
+
+pub(crate) fn initialize_ui(
+    main_window: &MainWindow,
+    textbox_window: &TextboxWindow,
+    capture_toolbar: &CaptureToolbarWindow,
+    http_client: &reqwest::Client,
+) -> StartupState {
+    // Setup initial window states
+    sync_ocr_window_size(&main_window);
+    textbox_window
+        .window()
+        .set_size(slint::LogicalSize::new(600.0, 200.0));
+    capture_toolbar
+        .window()
+        .set_size(slint::LogicalSize::new(CAPTURE_TOOLBAR_WIDTH, 48.0));
+    let mut initial_settings = load_app_settings();
+    main_window.set_skip_empty_ocr(initial_settings.skip_empty_ocr);
+    main_window.set_translation_glossary(initial_settings.translation_glossary.clone().into());
     let initial_capture_folder = if !initial_settings.capture_folder.trim().is_empty()
         && Path::new(initial_settings.capture_folder.trim()).is_dir()
     {
