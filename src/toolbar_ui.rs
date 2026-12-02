@@ -564,6 +564,15 @@ pub(crate) fn register_callbacks(
         }
     });
 
+    // The result textbox carries the same VLM button as the capture toolbar, so a visible result
+    // can be refreshed without reaching back to the toolbar.
+    let toolbar_weak_textbox_vlm = capture_toolbar.as_weak();
+    textbox_window.on_vlm_clicked(move || {
+        if let Some(toolbar) = toolbar_weak_textbox_vlm.upgrade() {
+            toolbar.invoke_vlm_clicked();
+        }
+    });
+
     let toolbar_weak_color = capture_toolbar.as_weak();
     let selection_weak_color = selection_window.as_weak();
     let state_color = state.clone();

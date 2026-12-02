@@ -2,6 +2,7 @@
 
 import { Button, Slider, ScrollView, Palette } from "std-widgets.slint";
 import { MarkdownBlock } from "../types/markdown.slint";
+import { ToolbarButton } from "../components/toolbar-button.slint";
 
 export component TextboxWindow inherits Window {
     title: "Textbox";
@@ -11,7 +12,8 @@ export component TextboxWindow inherits Window {
     resize-border-width: 6px;
     preferred-width: 600px;
     preferred-height: 200px;
-    min-width: 320px;
+    // Leaves room for the VLM button plus every titlebar control on a single line.
+    min-width: 352px;
     min-height: 100px;
     background: dark_theme ? #2b2b31 : #f8fafc;
     default-font-family: root.result_font_family;
@@ -31,6 +33,7 @@ export component TextboxWindow inherits Window {
     callback close-clicked();
     callback preset-selected(string);
     callback preset-menu-requested(float, float);
+    callback vlm-clicked();
     private property <[MarkdownBlock]> blocks: render-markdown(text);
     private property <color> foreground: dark_theme
         ? (text_color == #1e293b || text_color == #000000 ? #f8fafc : text_color)
@@ -207,6 +210,16 @@ export component TextboxWindow inherits Window {
                         }
                     }
                 }
+            }
+            // Same VLM action as the capture toolbar button: pick a region and stream the
+            // vision model's answer into this window.
+            ToolbarButton {
+                icon: @image-url("../icons/vlm.svg");
+                dark_theme: root.dark_theme;
+                width: 28px;
+                height: 28px;
+                icon_size: 16px;
+                pressed => { root.vlm-clicked(); }
             }
             preset-control := Rectangle {
                 width: 120px;
