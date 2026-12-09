@@ -285,6 +285,9 @@ pub(crate) fn configure_textbox_native_theme(textbox: &TextboxWindow, dark_theme
         let hwnd = windows::Win32::Foundation::HWND(handle.hwnd.get() as _);
         win_utils::set_title_bar_theme(hwnd, dark_theme);
         win_utils::set_exclude_from_capture(hwnd);
+        // The textbox gets a new native window on every show, and Slint only forwards
+        // `always-on-top` when the window level changes, so re-apply the topmost band here.
+        win_utils::set_topmost(hwnd);
         configured = true;
     });
     configured
@@ -315,27 +318,46 @@ pub(crate) fn schedule_textbox_native_theme(textbox: slint::Weak<TextboxWindow>,
 /// Windows can push the overlay behind an application that occupies the screen in fullscreen mode,
 /// so the topmost band is re-applied while another process owns a fullscreen foreground window.
 ///
+/// While the region selector is visible it owns the top of the window stack. Raising the overlay
+/// there would draw the translation text over the selection surface, so the selector is re-applied
+/// to the topmost band instead and the overlay stays behind it until the selection ends.
+///
 /// The caller must keep the returned timer alive; dropping it stops the guard.
 #[cfg(target_os = "windows")]
 pub(crate) fn start_overlay_topmost_guard(
     overlay: slint::Weak<OverlayWindow>,
     textbox: slint::Weak<TextboxWindow>,
+    selection: slint::Weak<SelectionWindow>,
 ) -> slint::Timer {
     let timer = slint::Timer::default();
     timer.start(
         slint::TimerMode::Repeated,
         Duration::from_millis(500),
         move || {
-            let overlay = overlay.upgrade().filter(|window| window.window().is_visible());
-            let textbox = textbox.upgrade().filter(|window| window.window().is_visible());
-            if (overlay.is_none() && textbox.is_none()) || !win_utils::foreground_app_is_fullscreen() {
+            // Repeating the raise also puts an overlay that another path (starting OCR or the
+            // overlay toggle) showed after the selector back behind the selection surface.
+            if let Some(selection) = selection
+                .upgrade()
+                .filter(|window| window.window().is_visible())
+            {
+                reassert_topmost(selection.window(), true);
                 return;
             }
+            let overlay = overlay.upgrade().filter(|window| window.window().is_visible());
+            let textbox = textbox.upgrade().filter(|window| window.window().is_visible());
+            if overlay.is_none() && textbox.is_none() {
+                return;
+            }
+            // A fullscreen application orders itself above the topmost band, so re-insert the band
+            // at the top then. Otherwise the band is only restored when it is missing altogether:
+            // hiding these windows destroys their native windows, and Slint does not forward
+            // `always-on-top` to the one it re-creates on the next show.
+            let force_raise = win_utils::foreground_app_is_fullscreen();
             if let Some(overlay) = overlay {
-                reassert_topmost(overlay.window());
+                reassert_topmost(overlay.window(), force_raise);
             }
             if let Some(textbox) = textbox {
-                reassert_topmost(textbox.window());
+                reassert_topmost(textbox.window(), force_raise);
             }
         },
     );
@@ -385,8 +407,12 @@ pub(crate) fn start_overlay_pointer_guard(overlay: slint::Weak<OverlayWindow>) -
 }
 
 /// Re-applies the topmost band to a window without moving it or stealing focus.
+///
+/// `force_raise` also moves a window that already sits in the band back to its top. Without it the
+/// band is only applied when the window lost it, which keeps the relative order of this app's
+/// windows and avoids needless window messages for windows that are already correct.
 #[cfg(target_os = "windows")]
-fn reassert_topmost(window: &slint::Window) {
+fn reassert_topmost(window: &slint::Window, force_raise: bool) {
     let _ = window.with_winit_window(|winit_window| {
         use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -396,7 +422,10 @@ fn reassert_topmost(window: &slint::Window) {
         let RawWindowHandle::Win32(handle) = handle.as_raw() else {
             return;
         };
-        win_utils::set_topmost(windows::Win32::Foundation::HWND(handle.hwnd.get() as _));
+        let hwnd = windows::Win32::Foundation::HWND(handle.hwnd.get() as _);
+        if force_raise || !win_utils::is_topmost(hwnd) {
+            win_utils::set_topmost(hwnd);
+        }
     });
 }
 
@@ -832,6 +861,11 @@ fn configure_selection_native_window(selection: &SelectionWindow) {
                 win_utils::set_tool_window(hwnd, true);
                 win_utils::set_exclude_from_capture(hwnd);
                 win_utils::disable_window_transitions(hwnd);
+                // Hiding the selector destroys its native window. Slint's winit backend only
+                // applies `always-on-top` when the level changes, so the recreated window stays
+                // in the normal band and the selector opens behind a topmost foreground window.
+                // Re-apply the topmost band after every show so the whole desktop stays usable.
+                win_utils::set_topmost(hwnd);
             }
         }
     });

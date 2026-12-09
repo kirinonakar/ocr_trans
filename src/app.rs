@@ -174,8 +174,11 @@ pub(crate) async fn run(
     // re-applies the topmost window band while another process owns a fullscreen foreground
     // window, and the timer stays alive until the event loop exits.
     #[cfg(target_os = "windows")]
-    let _overlay_topmost_guard =
-        start_overlay_topmost_guard(overlay_window.as_weak(), textbox_window.as_weak());
+    let _overlay_topmost_guard = start_overlay_topmost_guard(
+        overlay_window.as_weak(),
+        textbox_window.as_weak(),
+        selection_window.as_weak(),
+    );
 
     // Slint refreshes hover only on pointer moves, so the overlay's close button follows the real
     // cursor position instead of a stale hover left over from the previous draw.

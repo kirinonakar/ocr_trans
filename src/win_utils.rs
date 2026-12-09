@@ -176,6 +176,19 @@ pub fn cursor_inside_window(hwnd: HWND) -> bool {
     }
 }
 
+/// Whether the window currently sits in the system's topmost band.
+///
+/// Slint only forwards `always-on-top` when the level changes, so a window whose native window was
+/// destroyed by `hide_window_and_release_surface` comes back without the band. Callers read the
+/// real extended style instead of trusting the Slint property.
+pub fn is_topmost(hwnd: HWND) -> bool {
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST;
+
+        GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as i32 != 0
+    }
+}
+
 /// Re-applies the topmost band to the window without resizing it, moving it, or stealing focus.
 ///
 /// An application running in fullscreen can push an always-on-top overlay behind itself, so the

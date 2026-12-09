@@ -625,6 +625,9 @@ pub(crate) fn register_callbacks(
                                 win_utils::set_exclude_from_capture(hwnd);
                                 win_utils::disable_window_transitions(hwnd);
                                 win_utils::set_click_through(hwnd, main.get_use_textbox());
+                                // Slint does not forward `always-on-top` to the native window it
+                                // re-creates on the next show, so re-apply the band explicitly.
+                                win_utils::set_topmost(hwnd);
                             }
                         }
                     });
