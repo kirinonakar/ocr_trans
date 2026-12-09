@@ -303,6 +303,10 @@ impl ApiClient {
         provider(&self.provider).thinking(&self.model) == Thinking::Mimo
     }
 
+    fn is_opencode_deepseek_model(&self) -> bool {
+        provider(&self.provider).thinking(&self.model) == Thinking::DeepSeek
+    }
+
     fn is_opencode_provider(&self) -> bool {
         provider(&self.provider).session_header
     }
@@ -344,6 +348,18 @@ impl ApiClient {
             } else {
                 payload["reasoning_effort"] = serde_json::Value::String(level);
             }
+            return;
+        }
+
+        if self.is_opencode_deepseek_model() {
+            // DeepSeek disables reasoning through thinking.type, while both OpenCode
+            // gateways have accepted reasoning_effort "none"; send both fields.
+            payload["thinking"] = if level == "none" {
+                serde_json::json!({ "type": "disabled" })
+            } else {
+                serde_json::json!({ "type": "enabled" })
+            };
+            payload["reasoning_effort"] = serde_json::Value::String(level);
             return;
         }
 
@@ -804,6 +820,25 @@ mod tests {
             client.request_payload(&Input::Text("hello"))["reasoning_effort"],
             "xhigh"
         );
+        client.provider = "OpenCode Go".into();
+        client.model = "deepseek-v4-flash".into();
+        client.thinking_level = "none".into();
+        let payload = client.request_payload(&Input::Text("hello"));
+        assert_eq!(payload["thinking"]["type"], "disabled");
+        assert_eq!(payload["reasoning_effort"], "none");
+        client.thinking_level = "minimal".into();
+        let payload = client.request_payload(&Input::Text("hello"));
+        assert_eq!(payload["thinking"]["type"], "enabled");
+        assert_eq!(payload["reasoning_effort"], "minimal");
+        client.provider = "OpenCode Zen".into();
+        client.thinking_level = "disable".into();
+        let payload = client.request_payload(&Input::Text("hello"));
+        assert_eq!(payload["thinking"]["type"], "disabled");
+        assert_eq!(payload["reasoning_effort"], "none");
+        client.thinking_level = "medium".into();
+        let payload = client.request_payload(&Input::Text("hello"));
+        assert_eq!(payload["thinking"]["type"], "enabled");
+        assert_eq!(payload["reasoning_effort"], "medium");
         client.provider = "LMStudio".into();
         client.model = "gemma-4-31b-it".into();
         client.thinking_level = "minimal".into();

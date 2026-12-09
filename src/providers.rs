@@ -18,6 +18,7 @@ pub(crate) enum Thinking {
     Ollama,
     Unsloth,
     Mimo,
+    DeepSeek,
     OpenRouter,
 }
 
@@ -344,6 +345,12 @@ pub(crate) static PROVIDERS: &[Provider] = &[
                 thinking: Thinking::ReasoningEffort,
             },
             ModelOverride {
+                model: "deepseek",
+                prefix: true,
+                protocol: Protocol::ChatCompletions,
+                thinking: Thinking::DeepSeek,
+            },
+            ModelOverride {
                 model: "mimo-v2.5",
                 prefix: true,
                 protocol: Protocol::ChatCompletions,
@@ -369,7 +376,12 @@ pub(crate) static PROVIDERS: &[Provider] = &[
         ],
         protocol: Protocol::ChatCompletions,
         thinking: Thinking::ReasoningEffort,
-        overrides: &[],
+        overrides: &[ModelOverride {
+            model: "deepseek",
+            prefix: true,
+            protocol: Protocol::ChatCompletions,
+            thinking: Thinking::DeepSeek,
+        }],
         key_target: Some("ocr_trans/opencode-zen-api-key"),
         key_file: None,
         key_env: Some("OPENCODE_ZEN_API_KEY"),
@@ -496,6 +508,22 @@ mod tests {
         assert_eq!(
             provider("OpenCode Zen").thinking("mimo-v2.5"),
             Thinking::ReasoningEffort
+        );
+        assert_eq!(
+            provider("OpenCode Go").thinking("deepseek-v4-flash"),
+            Thinking::DeepSeek
+        );
+        assert_eq!(
+            provider("OpenCode Zen").thinking("deepseek-v4-flash"),
+            Thinking::DeepSeek
+        );
+        assert_eq!(
+            provider(PROVIDER_LMSTUDIO).thinking("deepseek-v4-flash"),
+            Thinking::ReasoningEffort
+        );
+        assert_eq!(
+            provider("OpenRouter").thinking("deepseek-v4-flash"),
+            Thinking::OpenRouter
         );
         let gemini = provider("Google Gemini");
         // Redirected 2.5 aliases use the redirect target's levels.
