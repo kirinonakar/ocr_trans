@@ -153,6 +153,29 @@ pub fn set_layered(hwnd: HWND) {
     }
 }
 
+/// Whether the system cursor is inside the window's screen rectangle.
+///
+/// Slint refreshes a window's hover state only when the pointer moves, so a window that is shown
+/// or moved under a stationary pointer keeps its previous hover. Controls that reveal themselves
+/// on hover read the real cursor position instead.
+#[cfg(target_os = "windows")]
+pub fn cursor_inside_window(hwnd: HWND) -> bool {
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
+
+    unsafe {
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return false;
+        }
+        let mut point = POINT::default();
+        if GetCursorPos(&mut point).is_err() {
+            return false;
+        }
+        point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
+    }
+}
+
 /// Re-applies the topmost band to the window without resizing it, moving it, or stealing focus.
 ///
 /// An application running in fullscreen can push an always-on-top overlay behind itself, so the

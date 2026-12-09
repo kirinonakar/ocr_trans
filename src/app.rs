@@ -177,6 +177,11 @@ pub(crate) async fn run(
     let _overlay_topmost_guard =
         start_overlay_topmost_guard(overlay_window.as_weak(), textbox_window.as_weak());
 
+    // Slint refreshes hover only on pointer moves, so the overlay's close button follows the real
+    // cursor position instead of a stale hover left over from the previous draw.
+    #[cfg(target_os = "windows")]
+    let _overlay_pointer_guard = start_overlay_pointer_guard(overlay_window.as_weak());
+
     if !start_in_tray {
         main_window.show()?;
     }

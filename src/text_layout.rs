@@ -79,33 +79,69 @@ fn glyph_advance(character: char, size: f32) -> f32 {
 }
 
 fn is_wide_glyph(character: char) -> bool {
-    (character >= '\u{3000}' && character <= '\u{9FFF}')
-        || (character >= '\u{AC00}' && character <= '\u{D7AF}')
+    matches!(
+        character as u32,
+        0x2e80..=0x9fff // CJK radicals through CJK unified ideographs
+            | 0xac00..=0xd7af // Hangul syllables
+            | 0xf900..=0xfaff // CJK compatibility ideographs
+            | 0xfe30..=0xfe4f // CJK compatibility forms
+            | 0xff01..=0xff60 // Full-width forms
+            | 0xffe0..=0xffe6 // Full-width signs
+            | 0x1f300..=0x1faff // Emoji
+    )
 }
 
-/// Counts the lines Slint's `word-wrap` needs for one logical line. A word that does not fit
-/// moves to the next line as a whole and is only broken when it is wider than a full line,
-/// so counting wrapped lines is what keeps the last line from overflowing the overlay.
+/// Places one unbreakable unit (a Latin word or a single ideographic glyph) on the current line,
+/// moving it down as a whole and splitting it only when it is wider than a full line.
+fn place_unit(mut width: f32, used: &mut f32, lines: &mut f32, available_w: f32) {
+    if *used > 0.0 && *used + width > available_w {
+        *lines += 1.0;
+        *used = 0.0;
+    }
+    while width > available_w {
+        width -= available_w;
+        *lines += 1.0;
+    }
+    *used = (*used + width).min(available_w);
+}
+
+/// Counts the lines Slint's `word-wrap` needs for one logical line.
+///
+/// The Unicode line breaking rules keep Latin words together but allow a break between any two
+/// CJK or Hangul characters. Treating Korean and Japanese text as whole words over-counted the
+/// lines and shrank the fitted font far below the size the overlay could hold, so ideographic
+/// glyphs are placed one by one and everything else is accumulated into a word.
 fn wrapped_line_count(line: &str, available_w: f32, size: f32) -> f32 {
     let mut lines = 1.0;
     let mut used = 0.0;
+    let mut word = 0.0;
 
-    for word in line.split_whitespace() {
-        let mut word_width: f32 = word.chars().map(|c| glyph_advance(c, size)).sum();
-        if used > 0.0 {
-            if used + size * 0.3 + word_width > available_w {
-                lines += 1.0;
-                used = 0.0;
-            } else {
-                used += size * 0.3;
+    for character in line.chars() {
+        if is_wide_glyph(character) {
+            if word > 0.0 {
+                place_unit(word, &mut used, &mut lines, available_w);
+                word = 0.0;
             }
+            place_unit(
+                glyph_advance(character, size),
+                &mut used,
+                &mut lines,
+                available_w,
+            );
+        } else if character.is_whitespace() {
+            if word > 0.0 {
+                place_unit(word, &mut used, &mut lines, available_w);
+                word = 0.0;
+            }
+            // A break at a space keeps the space on the line it ends.
+            used = (used + glyph_advance(character, size)).min(available_w);
+        } else {
+            word += glyph_advance(character, size);
         }
-        while used + word_width > available_w {
-            word_width -= available_w - used;
-            lines += 1.0;
-            used = 0.0;
-        }
-        used += word_width;
+    }
+
+    if word > 0.0 {
+        place_unit(word, &mut used, &mut lines, available_w);
     }
 
     lines
@@ -116,9 +152,9 @@ pub(crate) fn calculate_font_size(text: &str, width: f32, height: f32, max_size:
         return max_size;
     }
 
-    // Match the text bounds in overlay.slint: a 4px inset plus the close button on the
-    // right. The extra margin keeps glyph edges and descenders off the clip boundary.
-    let available_w = (width - 30.0).max(1.0);
+    // Match the text bounds in overlay.slint: a 4px inset on every side, with the text
+    // flowing under the close button. The extra margin keeps glyph edges off the clip.
+    let available_w = (width - 12.0).max(1.0);
     let available_h = (height - 12.0).max(1.0);
 
     // "Searching..." may grow slightly past the configured size, but never past the box.
@@ -263,9 +299,26 @@ pub(crate) fn ruler_clipboard_text(rect: capture::CaptureRect) -> String {
 mod text_tests {
     use super::{
         calculate_font_size, clean_text, ruler_clipboard_text, ruler_selection_lines,
-        ruler_toolbar_tooltip,
+        ruler_toolbar_tooltip, wrapped_line_count,
     };
     use crate::capture::CaptureRect;
+
+    #[test]
+    fn breaks_ideographic_text_between_characters() {
+        // 10 Hangul syllables: a line that holds 5 glyphs needs two lines, not ten.
+        assert_eq!(wrapped_line_count("가나다라마바사아자차", 50.0, 10.0), 2.0);
+        // Latin words stay together, so "aa bb" needs one line per word here.
+        assert_eq!(wrapped_line_count("aa bb", 12.0, 10.0), 2.0);
+        // A single word wider than the line is split, matching word-wrap's fallback.
+        assert_eq!(wrapped_line_count("aaaa", 11.6, 10.0), 2.0);
+    }
+
+    #[test]
+    fn roomy_box_keeps_the_requested_font_size() {
+        // Korean breaks between syllables, so a roomy overlay must not shrink the text.
+        let korean = "안녕하세요 반갑습니다 오늘도 좋은 하루 되세요";
+        assert_eq!(calculate_font_size(korean, 400.0, 120.0, 32.0), 32.0);
+    }
 
     #[test]
     fn fitted_font_size_stays_inside_the_overlay_text_box() {

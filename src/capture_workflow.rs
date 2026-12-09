@@ -342,6 +342,48 @@ pub(crate) fn start_overlay_topmost_guard(
     timer
 }
 
+/// Reveals the overlay's close button only while the pointer really is over the translation box.
+///
+/// Slint refreshes a window's hover state only when the pointer moves, so an overlay that is shown,
+/// moved, or resized under a stationary pointer keeps the hover from its previous position and the
+/// close button stayed visible right after drawing. Polling the native cursor position keeps the
+/// reveal tied to the real pointer.
+///
+/// The caller must keep the returned timer alive; dropping it stops the tracking.
+#[cfg(target_os = "windows")]
+pub(crate) fn start_overlay_pointer_guard(overlay: slint::Weak<OverlayWindow>) -> slint::Timer {
+    let timer = slint::Timer::default();
+    timer.start(
+        slint::TimerMode::Repeated,
+        Duration::from_millis(50),
+        move || {
+            let Some(overlay) = overlay.upgrade() else {
+                return;
+            };
+            if !overlay.window().is_visible() || !overlay.get_show_text() {
+                overlay.set_pointer_inside(false);
+                return;
+            }
+            let mut pointer_inside = false;
+            let _ = overlay.window().with_winit_window(|winit_window| {
+                use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+                let Ok(handle) = winit_window.window_handle() else {
+                    return;
+                };
+                let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+                    return;
+                };
+                pointer_inside = win_utils::cursor_inside_window(
+                    windows::Win32::Foundation::HWND(handle.hwnd.get() as _),
+                );
+            });
+            overlay.set_pointer_inside(pointer_inside);
+        },
+    );
+    timer
+}
+
 /// Re-applies the topmost band to a window without moving it or stealing focus.
 #[cfg(target_os = "windows")]
 fn reassert_topmost(window: &slint::Window) {
