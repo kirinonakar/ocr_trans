@@ -64,49 +64,79 @@ fn is_japanese_spacing_char(character: char) -> bool {
     )
 }
 
+/// Estimated advance width of one glyph at the given font size, in pixels.
+fn glyph_advance(character: char, size: f32) -> f32 {
+    if is_wide_glyph(character) {
+        // CJK characters are essentially square (1.0 ratio)
+        size
+    } else if character.is_whitespace() {
+        // Spaces are narrower (0.3 ratio)
+        size * 0.3
+    } else {
+        // Latin/Numbers are roughly 0.55-0.6 ratio
+        size * 0.58
+    }
+}
+
+fn is_wide_glyph(character: char) -> bool {
+    (character >= '\u{3000}' && character <= '\u{9FFF}')
+        || (character >= '\u{AC00}' && character <= '\u{D7AF}')
+}
+
+/// Counts the lines Slint's `word-wrap` needs for one logical line. A word that does not fit
+/// moves to the next line as a whole and is only broken when it is wider than a full line,
+/// so counting wrapped lines is what keeps the last line from overflowing the overlay.
+fn wrapped_line_count(line: &str, available_w: f32, size: f32) -> f32 {
+    let mut lines = 1.0;
+    let mut used = 0.0;
+
+    for word in line.split_whitespace() {
+        let mut word_width: f32 = word.chars().map(|c| glyph_advance(c, size)).sum();
+        if used > 0.0 {
+            if used + size * 0.3 + word_width > available_w {
+                lines += 1.0;
+                used = 0.0;
+            } else {
+                used += size * 0.3;
+            }
+        }
+        while used + word_width > available_w {
+            word_width -= available_w - used;
+            lines += 1.0;
+            used = 0.0;
+        }
+        used += word_width;
+    }
+
+    lines
+}
+
 pub(crate) fn calculate_font_size(text: &str, width: f32, height: f32, max_size: f32) -> f32 {
     if text.is_empty() {
         return max_size;
     }
 
-    // Match the text bounds in overlay.slint, including the close button at the right.
-    let available_w = (width - 32.0).max(1.0);
-    let available_h = (height - 8.0).max(1.0);
+    // Match the text bounds in overlay.slint: a 4px inset plus the close button on the
+    // right. The extra margin keeps glyph edges and descenders off the clip boundary.
+    let available_w = (width - 30.0).max(1.0);
+    let available_h = (height - 12.0).max(1.0);
 
-    // Responsive font size for Searching...
-    if text.starts_with("Searching...") {
-        return (max_size * 1.1).min(available_h).max(10.0);
-    }
+    // "Searching..." may grow slightly past the configured size, but never past the box.
+    let max_size = if text.starts_with("Searching...") {
+        (max_size * 1.1).min(available_h)
+    } else {
+        max_size
+    };
 
     // Helper closure to check if text fits at a given font size
     let fits = |size: f32| -> bool {
-        let line_height_est = size * 1.35; // Slightly tighter line height for better fitting
+        // Slint draws with the font's own line height (about 1.2-1.5em depending on the
+        // face), so a generous estimate is what keeps the last line from being clipped.
+        let line_height_est = size * 1.45;
         let mut total_height = 0.0;
 
         for line in text.lines() {
-            let line_trimmed = line.trim();
-            if line_trimmed.is_empty() {
-                total_height += line_height_est;
-            } else {
-                let mut line_width = 0.0;
-                for c in line_trimmed.chars() {
-                    // CJK characters are essentially square (1.0 ratio)
-                    // Latin/Numbers are roughly 0.55-0.6 ratio
-                    // Spaces are narrower (0.3 ratio)
-                    let char_w = if (c >= '\u{3000}' && c <= '\u{9FFF}')
-                        || (c >= '\u{AC00}' && c <= '\u{D7AF}')
-                    {
-                        size
-                    } else if c.is_whitespace() {
-                        size * 0.3
-                    } else {
-                        size * 0.58
-                    };
-                    line_width += char_w;
-                }
-                let num_wrapped_lines = (line_width / available_w).ceil().max(1.0);
-                total_height += num_wrapped_lines * line_height_est;
-            }
+            total_height += wrapped_line_count(line, available_w, size) * line_height_est;
             if total_height > available_h {
                 return false;
             }
@@ -117,12 +147,12 @@ pub(crate) fn calculate_font_size(text: &str, width: f32, height: f32, max_size:
     // Binary search for the best font size (8.0 to max_size)
     // This provides much better precision and performance than linear search.
     let mut low = 8.0;
-    let mut high = max_size;
+    let mut high = max_size.max(low);
     let mut best_size = low;
 
     // Fast-path: check if max_size already fits
-    if fits(max_size) {
-        return max_size;
+    if fits(high) {
+        return high;
     }
 
     // Binary search for precision (8 iterations = ~0.25px precision for range 8-72)
@@ -231,8 +261,23 @@ pub(crate) fn ruler_clipboard_text(rect: capture::CaptureRect) -> String {
 
 #[cfg(test)]
 mod text_tests {
-    use super::{clean_text, ruler_clipboard_text, ruler_selection_lines, ruler_toolbar_tooltip};
+    use super::{
+        calculate_font_size, clean_text, ruler_clipboard_text, ruler_selection_lines,
+        ruler_toolbar_tooltip,
+    };
     use crate::capture::CaptureRect;
+
+    #[test]
+    fn fitted_font_size_stays_inside_the_overlay_text_box() {
+        let text = "これは文字サイズの自動調整を確認するための長いテキストです。";
+        let small = calculate_font_size(text, 160.0, 80.0, 48.0);
+        let large = calculate_font_size(text, 480.0, 240.0, 48.0);
+        assert!((8.0..=48.0).contains(&small));
+        assert!((8.0..=48.0).contains(&large));
+        assert!(large > small);
+        // A short line keeps the requested size while there is room for it.
+        assert_eq!(calculate_font_size("あ", 200.0, 100.0, 48.0), 48.0);
+    }
 
     #[test]
     fn removes_spaces_inserted_between_japanese_characters() {

@@ -53,16 +53,16 @@ export component OverlayWindow inherits Window {
         // Close Button (X)
         close_button := Rectangle {
             visible: !is_textbox_mode;
-            x: parent.width - 28px;
-            y: 4px;
-            width: 24px;
-            height: 24px;
-            border-radius: 12px;
+            x: parent.width - 22px;
+            y: 5px;
+            width: 18px;
+            height: 18px;
+            border-radius: 9px;
             background: close_touch.has-hover ? #0000001a : #00000000;
             
             Text {
                 text: "×";
-                font-size: 20px;
+                font-size: 15px;
                 color: close_touch.has-hover ? #ef4444 : #64748b;
                 horizontal-alignment: center;
                 vertical-alignment: center;
