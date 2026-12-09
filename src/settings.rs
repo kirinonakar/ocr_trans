@@ -87,9 +87,11 @@ pub(crate) struct ProviderConfig {
 }
 
 pub(crate) fn configured_thinking_level(config: &ProviderConfig) -> String {
-    match config.thinking_level.trim().to_lowercase().as_str() {
-        "disable" | "disabled" => "disable".to_string(),
-        "low" | "medium" | "high" | "xhigh" | "max" => config.thinking_level.trim().to_lowercase(),
+    let level = config.thinking_level.trim().to_lowercase();
+    match level.as_str() {
+        // "disable" is the label older settings stored; keep loading it as "none".
+        "disable" | "disabled" => "none".to_string(),
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => level,
         _ => "default".to_string(),
     }
 }
@@ -895,6 +897,10 @@ mod tests {
         let json = serde_json::to_value(&config).unwrap();
         assert_eq!(json["opencode_zen_model"], "custom OpenCode Zen");
         assert_eq!(configured_thinking_level(&config), "high");
+        config.thinking_level = "disable".into();
+        assert_eq!(configured_thinking_level(&config), "none");
+        config.thinking_level = "minimal".into();
+        assert_eq!(configured_thinking_level(&config), "minimal");
     }
 
     #[test]
