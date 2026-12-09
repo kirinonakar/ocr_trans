@@ -24,8 +24,9 @@ pub(crate) enum Thinking {
 /// Canonical levels ordered from least to most reasoning.
 const THINKING_LEVELS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-// Gemini `thinkingLevel` ranges. MINIMAL is rejected by Gemini 3/4 Pro and XHIGH
-// only exists on newer models, so every family lists exactly what it documents.
+// Gemini `thinkingLevel` ranges. Gemini 3.7/3.8 Flash and the Pro models reject
+// MINIMAL, XHIGH only exists on some Gemini 4 models, so every family lists
+// exactly what it documents.
 const GEMINI_FLASH_LEVELS: &[&str] = &["minimal", "low", "medium", "high"];
 const GEMINI_PRO_LEVELS: &[&str] = &["low", "high"];
 const GEMINI_LOW_TO_HIGH: &[&str] = &["low", "medium", "high"];
@@ -123,7 +124,9 @@ pub(crate) static PROVIDERS: &[Provider] = &[
             "gemma-4-31b-it",
         ],
         protocol: Protocol::Gemini,
-        thinking: Thinking::GeminiLevel(GEMINI_FLASH_LEVELS),
+        // Fallback for unrecognized models: only the levels that every current
+        // Gemini 3/4 model accepts. Known families and aliases override this below.
+        thinking: Thinking::GeminiLevel(GEMINI_LOW_TO_HIGH),
         overrides: &[
             ModelOverride {
                 model: "gemma-4",
@@ -131,6 +134,21 @@ pub(crate) static PROVIDERS: &[Provider] = &[
                 protocol: Protocol::Gemini,
                 thinking: Thinking::GeminiLevel(GEMMA_LEVELS),
             },
+            // The Developer API redirects these 2.5 models to Gemini 3 models, which
+            // reject thinkingBudget; follow the redirect target's levels instead.
+            ModelOverride {
+                model: "gemini-2.5-pro",
+                prefix: false,
+                protocol: Protocol::Gemini,
+                thinking: Thinking::GeminiLevel(GEMINI_LOW_TO_HIGH),
+            },
+            ModelOverride {
+                model: "gemini-2.5-flash",
+                prefix: false,
+                protocol: Protocol::Gemini,
+                thinking: Thinking::GeminiLevel(GEMINI_FLASH_LEVELS),
+            },
+            // Pinned 2.5 versions are not redirected and keep their thinking budgets.
             ModelOverride {
                 model: "gemini-2.5-pro",
                 prefix: true,
@@ -161,6 +179,38 @@ pub(crate) static PROVIDERS: &[Provider] = &[
                 protocol: Protocol::Gemini,
                 thinking: Thinking::GeminiLevel(GEMINI_LOW_TO_HIGH),
             },
+            // MINIMAL is still accepted by these Flash families.
+            ModelOverride {
+                model: "gemini-3.5-flash-lite",
+                prefix: true,
+                protocol: Protocol::Gemini,
+                thinking: Thinking::GeminiLevel(GEMINI_FLASH_LEVELS),
+            },
+            ModelOverride {
+                model: "gemini-3.6-flash",
+                prefix: true,
+                protocol: Protocol::Gemini,
+                thinking: Thinking::GeminiLevel(GEMINI_FLASH_LEVELS),
+            },
+            ModelOverride {
+                model: "gemini-3-flash",
+                prefix: true,
+                protocol: Protocol::Gemini,
+                thinking: Thinking::GeminiLevel(GEMINI_FLASH_LEVELS),
+            },
+            // Gemini 3.7 and 3.8 Flash no longer accept MINIMAL.
+            ModelOverride {
+                model: "gemini-3.7-flash",
+                prefix: true,
+                protocol: Protocol::Gemini,
+                thinking: Thinking::GeminiLevel(GEMINI_LOW_TO_HIGH),
+            },
+            ModelOverride {
+                model: "gemini-3.8-flash",
+                prefix: true,
+                protocol: Protocol::Gemini,
+                thinking: Thinking::GeminiLevel(GEMINI_LOW_TO_HIGH),
+            },
             ModelOverride {
                 model: "gemini-4-carbon",
                 prefix: true,
@@ -178,6 +228,26 @@ pub(crate) static PROVIDERS: &[Provider] = &[
                 prefix: true,
                 protocol: Protocol::Gemini,
                 thinking: Thinking::GeminiLevel(GEMINI_4_LEVELS),
+            },
+            // `latest` aliases follow the model Google currently serves there; update
+            // these rules if Google repoints an alias to a different family.
+            ModelOverride {
+                model: "gemini-flash-lite-latest",
+                prefix: false,
+                protocol: Protocol::Gemini,
+                thinking: Thinking::GeminiLevel(GEMINI_FLASH_LEVELS),
+            },
+            ModelOverride {
+                model: "gemini-flash-latest",
+                prefix: false,
+                protocol: Protocol::Gemini,
+                thinking: Thinking::GeminiLevel(GEMINI_LOW_TO_HIGH),
+            },
+            ModelOverride {
+                model: "gemini-pro-latest",
+                prefix: false,
+                protocol: Protocol::Gemini,
+                thinking: Thinking::GeminiLevel(GEMINI_LOW_TO_HIGH),
             },
         ],
         key_target: Some("ocr_trans/google-gemini-api-key"),
@@ -428,19 +498,50 @@ mod tests {
             Thinking::ReasoningEffort
         );
         let gemini = provider("Google Gemini");
+        // Redirected 2.5 aliases use the redirect target's levels.
         assert_eq!(
             gemini.thinking("gemini-2.5-flash"),
+            Thinking::GeminiLevel(GEMINI_FLASH_LEVELS)
+        );
+        assert_eq!(
+            gemini.thinking("gemini-2.5-pro"),
+            Thinking::GeminiLevel(GEMINI_LOW_TO_HIGH)
+        );
+        // Pinned versions keep the documented budgets.
+        assert_eq!(
+            gemini.thinking("gemini-2.5-flash-001"),
             Thinking::GeminiBudget {
                 max: GEMINI_25_FLASH_MAX_BUDGET,
                 can_disable: true
             }
         );
         assert_eq!(
-            gemini.thinking("gemini-2.5-pro"),
+            gemini.thinking("gemini-2.5-pro-001"),
             Thinking::GeminiBudget {
                 max: GEMINI_25_PRO_MAX_BUDGET,
                 can_disable: false
             }
+        );
+        // 3.7/3.8 Flash dropped MINIMAL; 3.5 Lite and 3.6 Flash still accept it.
+        assert_eq!(
+            gemini.thinking("gemini-3.7-flash"),
+            Thinking::GeminiLevel(GEMINI_LOW_TO_HIGH)
+        );
+        assert_eq!(
+            gemini.thinking("gemini-3.8-flash"),
+            Thinking::GeminiLevel(GEMINI_LOW_TO_HIGH)
+        );
+        assert_eq!(
+            gemini.thinking("gemini-3.5-flash-lite"),
+            Thinking::GeminiLevel(GEMINI_FLASH_LEVELS)
+        );
+        assert_eq!(
+            gemini.thinking("gemini-flash-lite-latest"),
+            Thinking::GeminiLevel(GEMINI_FLASH_LEVELS)
+        );
+        assert_eq!(
+            gemini.thinking("gemini-flash-latest"),
+            Thinking::GeminiLevel(GEMINI_LOW_TO_HIGH)
         );
         assert_eq!(
             gemini.thinking("gemma-4-31b-it"),

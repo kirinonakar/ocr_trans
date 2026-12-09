@@ -855,7 +855,37 @@ mod tests {
             "none"
         );
         client.provider = "Google Gemini".into();
+        // Redirected 2.5 models are served by Gemini 3 and take a thinking level.
         client.model = "gemini-2.5-flash".into();
+        for (level, expected) in [
+            ("none", "MINIMAL"),
+            ("minimal", "MINIMAL"),
+            ("xhigh", "HIGH"),
+        ] {
+            client.thinking_level = level.into();
+            let config = client.gemini_thinking_config().unwrap();
+            assert!(config.thinking_budget.is_none());
+            assert_eq!(config.thinking_level.as_deref(), Some(expected));
+        }
+        client.model = "gemini-2.5-pro".into();
+        for (level, expected) in [
+            ("none", "LOW"),
+            ("minimal", "LOW"),
+            ("medium", "MEDIUM"),
+            ("xhigh", "HIGH"),
+        ] {
+            client.thinking_level = level.into();
+            assert_eq!(
+                client
+                    .gemini_thinking_config()
+                    .unwrap()
+                    .thinking_level
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+        // Pinned versions keep their thinking budgets.
+        client.model = "gemini-2.5-flash-001".into();
         client.thinking_level = "none".into();
         assert_eq!(
             client.gemini_thinking_config().unwrap().thinking_budget,
@@ -866,7 +896,17 @@ mod tests {
             client.gemini_thinking_config().unwrap().thinking_budget,
             Some(512)
         );
-        client.model = "gemini-2.5-pro".into();
+        client.thinking_level = "xhigh".into();
+        assert_eq!(
+            client.gemini_thinking_config().unwrap().thinking_budget,
+            Some(16384)
+        );
+        client.thinking_level = "max".into();
+        assert_eq!(
+            client.gemini_thinking_config().unwrap().thinking_budget,
+            Some(24576)
+        );
+        client.model = "gemini-2.5-pro-001".into();
         client.thinking_level = "none".into();
         assert_eq!(
             client.gemini_thinking_config().unwrap().thinking_budget,
@@ -877,22 +917,21 @@ mod tests {
             client.gemini_thinking_config().unwrap().thinking_budget,
             Some(32768)
         );
-        client.model = "gemini-2.5-flash".into();
-        client.thinking_level = "xhigh".into();
-        assert_eq!(
-            client.gemini_thinking_config().unwrap().thinking_budget,
-            Some(16384)
-        );
+        // Aliases follow the model Google currently serves there.
         client.model = "gemini-flash-latest".into();
-        assert_eq!(
-            client
-                .gemini_thinking_config()
-                .unwrap()
-                .thinking_level
-                .as_deref(),
-            Some("HIGH")
-        );
-        client.thinking_level = "none".into();
+        for (level, expected) in [("none", "LOW"), ("minimal", "LOW"), ("medium", "MEDIUM")] {
+            client.thinking_level = level.into();
+            assert_eq!(
+                client
+                    .gemini_thinking_config()
+                    .unwrap()
+                    .thinking_level
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+        client.model = "gemini-flash-lite-latest".into();
+        client.thinking_level = "minimal".into();
         assert_eq!(
             client
                 .gemini_thinking_config()
@@ -901,6 +940,29 @@ mod tests {
                 .as_deref(),
             Some("MINIMAL")
         );
+        client.model = "gemini-3.7-flash".into();
+        for (level, expected) in [("minimal", "LOW"), ("medium", "MEDIUM")] {
+            client.thinking_level = level.into();
+            assert_eq!(
+                client
+                    .gemini_thinking_config()
+                    .unwrap()
+                    .thinking_level
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+        client.model = "gemini-3.8-flash".into();
+        client.thinking_level = "none".into();
+        assert_eq!(
+            client
+                .gemini_thinking_config()
+                .unwrap()
+                .thinking_level
+                .as_deref(),
+            Some("LOW")
+        );
+        client.model = "gemini-3.5-flash-lite".into();
         client.thinking_level = "minimal".into();
         assert_eq!(
             client
