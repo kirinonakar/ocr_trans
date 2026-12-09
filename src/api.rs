@@ -1,4 +1,4 @@
-use crate::providers::{provider, Protocol, Thinking};
+use crate::providers::{nearest_level, provider, Protocol, Thinking};
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use reqwest::{Client, RequestBuilder};
@@ -158,15 +158,6 @@ enum Input<'a> {
     Text(&'a str),
 }
 
-/// Providers without a "minimal" tier use the lowest effort they accept.
-fn lowest_effort(level: &str) -> &str {
-    if level == "minimal" {
-        "low"
-    } else {
-        level
-    }
-}
-
 pub struct ApiClient {
     client: Client,
     endpoint: String,
@@ -267,34 +258,36 @@ impl ApiClient {
 
     fn gemini_thinking_config(&self) -> Option<GeminiThinkingConfig> {
         let level = self.normalized_thinking_level()?;
-        if provider(&self.provider).thinking(&self.model) == Thinking::GeminiBudget {
-            let budget = match level.as_str() {
-                // 2.5 Pro cannot turn thinking off; use its smallest valid budget.
-                "none" if self.model.to_lowercase().contains("pro") => 128,
-                "none" => 0,
-                "minimal" => 512,
-                "low" => 1024,
-                "medium" => 4096,
-                "high" | "xhigh" | "max" => 8192,
-                _ => return None,
-            };
-            Some(GeminiThinkingConfig {
-                thinking_level: None,
-                thinking_budget: Some(budget),
-            })
-        } else {
-            // Gemini 3 and 4 cannot turn thinking off, and some newer models reject
-            // MINIMAL, so the lowest universally accepted level covers both cases.
-            let thinking_level = match level.as_str() {
-                "none" | "minimal" | "low" => "LOW",
-                "medium" => "MEDIUM",
-                "high" | "xhigh" | "max" => "HIGH",
-                _ => return None,
-            };
-            Some(GeminiThinkingConfig {
-                thinking_level: Some(thinking_level.to_string()),
-                thinking_budget: None,
-            })
+        match provider(&self.provider).thinking(&self.model) {
+            Thinking::GeminiBudget { max, can_disable } => {
+                let budget = match level.as_str() {
+                    // 2.5 Pro cannot turn thinking off; use its smallest valid budget.
+                    "none" if !can_disable => 128,
+                    "none" => 0,
+                    "minimal" => 512,
+                    "low" => 1024,
+                    "medium" => 4096,
+                    "high" => 8192,
+                    "xhigh" => 16384,
+                    "max" => max,
+                    _ => return None,
+                };
+                Some(GeminiThinkingConfig {
+                    thinking_level: None,
+                    thinking_budget: Some(budget.min(max)),
+                })
+            }
+            Thinking::GeminiLevel(levels) => {
+                // Levels the model documents are sent unchanged; only unsupported
+                // requests move to the nearest accepted level, so MINIMAL and XHIGH
+                // reach the models that accept them.
+                let thinking_level = nearest_level(levels, &level)?;
+                Some(GeminiThinkingConfig {
+                    thinking_level: Some(thinking_level.to_uppercase()),
+                    thinking_budget: None,
+                })
+            }
+            _ => None,
         }
     }
 
@@ -331,7 +324,7 @@ impl ApiClient {
             payload["reasoning"] = if level == "none" {
                 serde_json::json!({ "enabled": false })
             } else {
-                // OpenRouter accepts minimal directly and maps unsupported non-none efforts.
+                // OpenRouter accepts every level and maps unsupported efforts itself.
                 serde_json::json!({ "effort": level })
             };
             return;
@@ -340,8 +333,7 @@ impl ApiClient {
         if self.is_unsloth_endpoint() {
             payload["enable_thinking"] = serde_json::Value::Bool(level != "none");
             if level != "none" {
-                payload["reasoning_effort"] =
-                    serde_json::Value::String(lowest_effort(&level).to_string());
+                payload["reasoning_effort"] = serde_json::Value::String(level);
             }
             return;
         }
@@ -350,28 +342,20 @@ impl ApiClient {
             if level == "none" {
                 payload["thinking"] = serde_json::json!({ "type": "disabled" });
             } else {
-                let effort = match level.as_str() {
-                    "xhigh" | "max" => "high",
-                    _ => lowest_effort(&level),
-                };
-                payload["reasoning_effort"] = serde_json::Value::String(effort.to_string());
+                payload["reasoning_effort"] = serde_json::Value::String(level);
             }
             return;
         }
 
-        if level == "none" {
-            // Models that always reason, such as Cerebras gpt-oss, reject "none".
-            let effort =
-                if self.provider == "Cerebras" && self.model.to_lowercase().contains("gpt-oss") {
-                    "low"
-                } else {
-                    "none"
-                };
-            payload["reasoning_effort"] = serde_json::Value::String(effort.to_string());
-        } else {
-            payload["reasoning_effort"] =
-                serde_json::Value::String(lowest_effort(&level).to_string());
-        }
+        // Only models with documented effort ranges are adjusted; unknown ranges are
+        // forwarded so a new model is never capped without evidence. Documented levels
+        // also keep their value, so "minimal" reaches servers that accept it.
+        let effort = provider(&self.provider)
+            .reasoning_efforts(&self.model)
+            .and_then(|levels| nearest_level(levels, level.as_str()))
+            .map(str::to_string)
+            .unwrap_or(level);
+        payload["reasoning_effort"] = serde_json::Value::String(effort);
     }
 
     fn apply_ollama_thinking(&self, payload: &mut serde_json::Value) {
@@ -381,11 +365,9 @@ impl ApiClient {
         payload["think"] = if level == "none" {
             serde_json::Value::Bool(false)
         } else {
-            let level = match level.as_str() {
-                "xhigh" => "max",
-                _ => lowest_effort(&level),
-            };
-            serde_json::Value::String(level.to_string())
+            // /api/show reports the levels a model supports; forward the request
+            // instead of inventing a different value.
+            serde_json::Value::String(level)
         };
     }
 
@@ -394,12 +376,7 @@ impl ApiClient {
             return;
         };
 
-        let effort = if level == "none" {
-            "none"
-        } else {
-            lowest_effort(&level)
-        };
-        payload["reasoning"] = serde_json::json!({ "effort": effort });
+        payload["reasoning"] = serde_json::json!({ "effort": level });
     }
 
     fn ollama_api_url(&self, path: &str) -> String {
@@ -806,6 +783,11 @@ mod tests {
             client.request_payload(&Input::Text("hello"))["enable_thinking"],
             false
         );
+        client.thinking_level = "minimal".into();
+        assert_eq!(
+            client.request_payload(&Input::Text("hello"))["reasoning_effort"],
+            "minimal"
+        );
         client.provider = "OpenCode Go".into();
         client.model = "mimo-v2.5-test".into();
         client.thinking_level = "none".into();
@@ -815,12 +797,62 @@ mod tests {
         client.thinking_level = "minimal".into();
         assert_eq!(
             client.request_payload(&Input::Text("hello"))["reasoning_effort"],
+            "minimal"
+        );
+        client.thinking_level = "xhigh".into();
+        assert_eq!(
+            client.request_payload(&Input::Text("hello"))["reasoning_effort"],
+            "xhigh"
+        );
+        client.provider = "LMStudio".into();
+        client.model = "gemma-4-31b-it".into();
+        client.thinking_level = "minimal".into();
+        assert_eq!(
+            client.request_payload(&Input::Text("hello"))["reasoning_effort"],
+            "minimal"
+        );
+        client.provider = "OpenCode Go".into();
+        client.model = "gpt-5.6-luna".into();
+        assert_eq!(
+            client.request_payload(&Input::Text("hello"))["reasoning"]["effort"],
+            "minimal"
+        );
+        client.provider = "Ollama".into();
+        client.model = "gemma4".into();
+        client.thinking_level = "none".into();
+        assert_eq!(client.request_payload(&Input::Text("hello"))["think"], false);
+        client.thinking_level = "minimal".into();
+        assert_eq!(
+            client.request_payload(&Input::Text("hello"))["think"],
+            "minimal"
+        );
+        client.thinking_level = "xhigh".into();
+        assert_eq!(
+            client.request_payload(&Input::Text("hello"))["think"],
+            "xhigh"
+        );
+        client.provider = "Cerebras".into();
+        client.model = "gpt-oss-120b".into();
+        client.thinking_level = "none".into();
+        assert_eq!(
+            client.request_payload(&Input::Text("hello"))["reasoning_effort"],
+            "low"
+        );
+        client.thinking_level = "minimal".into();
+        assert_eq!(
+            client.request_payload(&Input::Text("hello"))["reasoning_effort"],
             "low"
         );
         client.thinking_level = "xhigh".into();
         assert_eq!(
             client.request_payload(&Input::Text("hello"))["reasoning_effort"],
             "high"
+        );
+        client.model = "gemma-4-31b".into();
+        client.thinking_level = "none".into();
+        assert_eq!(
+            client.request_payload(&Input::Text("hello"))["reasoning_effort"],
+            "none"
         );
         client.provider = "Google Gemini".into();
         client.model = "gemini-2.5-flash".into();
@@ -840,11 +872,16 @@ mod tests {
             client.gemini_thinking_config().unwrap().thinking_budget,
             Some(128)
         );
+        client.thinking_level = "max".into();
+        assert_eq!(
+            client.gemini_thinking_config().unwrap().thinking_budget,
+            Some(32768)
+        );
         client.model = "gemini-2.5-flash".into();
         client.thinking_level = "xhigh".into();
         assert_eq!(
             client.gemini_thinking_config().unwrap().thinking_budget,
-            Some(8192)
+            Some(16384)
         );
         client.model = "gemini-flash-latest".into();
         assert_eq!(
@@ -862,7 +899,7 @@ mod tests {
                 .unwrap()
                 .thinking_level
                 .as_deref(),
-            Some("LOW")
+            Some("MINIMAL")
         );
         client.thinking_level = "minimal".into();
         assert_eq!(
@@ -871,19 +908,49 @@ mod tests {
                 .unwrap()
                 .thinking_level
                 .as_deref(),
-            Some("LOW")
+            Some("MINIMAL")
         );
-        client.provider = "Cerebras".into();
-        client.model = "gpt-oss-120b".into();
-        client.thinking_level = "none".into();
+        client.model = "gemma-4-31b-it".into();
+        for (level, expected) in [
+            ("none", "MINIMAL"),
+            ("minimal", "MINIMAL"),
+            ("low", "MINIMAL"),
+            ("medium", "HIGH"),
+            ("high", "HIGH"),
+            ("xhigh", "HIGH"),
+            ("max", "HIGH"),
+        ] {
+            client.thinking_level = level.into();
+            assert_eq!(
+                client
+                    .gemini_thinking_config()
+                    .unwrap()
+                    .thinking_level
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+        client.model = "gemini-3-pro-preview".into();
+        for (level, expected) in [("medium", "HIGH"), ("xhigh", "HIGH")] {
+            client.thinking_level = level.into();
+            assert_eq!(
+                client
+                    .gemini_thinking_config()
+                    .unwrap()
+                    .thinking_level
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+        client.model = "gemini-4-hydrogen".into();
+        client.thinking_level = "xhigh".into();
         assert_eq!(
-            client.request_payload(&Input::Text("hello"))["reasoning_effort"],
-            "low"
-        );
-        client.thinking_level = "minimal".into();
-        assert_eq!(
-            client.request_payload(&Input::Text("hello"))["reasoning_effort"],
-            "low"
+            client
+                .gemini_thinking_config()
+                .unwrap()
+                .thinking_level
+                .as_deref(),
+            Some("XHIGH")
         );
     }
 

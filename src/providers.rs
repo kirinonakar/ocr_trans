@@ -7,15 +7,59 @@ pub(crate) enum Protocol {
     Responses,
 }
 
+/// How a provider encodes the thinking level for a model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Thinking {
     ReasoningEffort,
-    GeminiLevel,
-    GeminiBudget,
+    /// Gemini `thinkingLevel`; the slice lists every level the model documents.
+    GeminiLevel(&'static [&'static str]),
+    /// Gemini 2.5 `thinkingBudget` range.
+    GeminiBudget { max: i32, can_disable: bool },
     Ollama,
     Unsloth,
     Mimo,
     OpenRouter,
+}
+
+/// Canonical levels ordered from least to most reasoning.
+const THINKING_LEVELS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+// Gemini `thinkingLevel` ranges. MINIMAL is rejected by Gemini 3/4 Pro and XHIGH
+// only exists on newer models, so every family lists exactly what it documents.
+const GEMINI_FLASH_LEVELS: &[&str] = &["minimal", "low", "medium", "high"];
+const GEMINI_PRO_LEVELS: &[&str] = &["low", "high"];
+const GEMINI_LOW_TO_HIGH: &[&str] = &["low", "medium", "high"];
+const GEMINI_4_LEVELS: &[&str] = &["low", "medium", "high", "xhigh"];
+/// Gemma 4 through the Gemini API: MINIMAL disables reasoning, HIGH is the other tier.
+const GEMMA_LEVELS: &[&str] = &["minimal", "high"];
+
+// Gemini 2.5 thinking budgets.
+const GEMINI_25_FLASH_MAX_BUDGET: i32 = 24576;
+const GEMINI_25_PRO_MAX_BUDGET: i32 = 32768;
+
+// Cerebras `reasoning_effort` ranges.
+const CEREBRAS_GPT_OSS_LEVELS: &[&str] = &["low", "medium", "high"];
+const CEREBRAS_GEMMA_LEVELS: &[&str] = &["none", "low", "medium", "high"];
+
+/// Picks the closest level the model accepts. Documented levels are never changed;
+/// only unsupported requests move, and ties go to the higher level so quality is
+/// not silently reduced.
+pub(crate) fn nearest_level(
+    supported: &'static [&'static str],
+    level: &str,
+) -> Option<&'static str> {
+    let target = THINKING_LEVELS.iter().position(|item| *item == level)?;
+    let mut closest = None;
+    for candidate in supported.iter().copied() {
+        let Some(index) = THINKING_LEVELS.iter().position(|item| *item == candidate) else {
+            continue;
+        };
+        let distance = index.abs_diff(target);
+        if closest.map_or(true, |(best, _)| distance <= best) {
+            closest = Some((distance, candidate));
+        }
+    }
+    closest.map(|(_, candidate)| candidate)
 }
 
 pub(crate) struct ModelOverride {
@@ -79,13 +123,63 @@ pub(crate) static PROVIDERS: &[Provider] = &[
             "gemma-4-31b-it",
         ],
         protocol: Protocol::Gemini,
-        thinking: Thinking::GeminiLevel,
-        overrides: &[ModelOverride {
-            model: "gemini-2.5",
-            prefix: true,
-            protocol: Protocol::Gemini,
-            thinking: Thinking::GeminiBudget,
-        }],
+        thinking: Thinking::GeminiLevel(GEMINI_FLASH_LEVELS),
+        overrides: &[
+            ModelOverride {
+                model: "gemma-4",
+                prefix: true,
+                protocol: Protocol::Gemini,
+                thinking: Thinking::GeminiLevel(GEMMA_LEVELS),
+            },
+            ModelOverride {
+                model: "gemini-2.5-pro",
+                prefix: true,
+                protocol: Protocol::Gemini,
+                thinking: Thinking::GeminiBudget {
+                    max: GEMINI_25_PRO_MAX_BUDGET,
+                    can_disable: false,
+                },
+            },
+            ModelOverride {
+                model: "gemini-2.5",
+                prefix: true,
+                protocol: Protocol::Gemini,
+                thinking: Thinking::GeminiBudget {
+                    max: GEMINI_25_FLASH_MAX_BUDGET,
+                    can_disable: true,
+                },
+            },
+            ModelOverride {
+                model: "gemini-3-pro",
+                prefix: true,
+                protocol: Protocol::Gemini,
+                thinking: Thinking::GeminiLevel(GEMINI_PRO_LEVELS),
+            },
+            ModelOverride {
+                model: "gemini-3.1-pro",
+                prefix: true,
+                protocol: Protocol::Gemini,
+                thinking: Thinking::GeminiLevel(GEMINI_LOW_TO_HIGH),
+            },
+            ModelOverride {
+                model: "gemini-4-carbon",
+                prefix: true,
+                protocol: Protocol::Gemini,
+                thinking: Thinking::GeminiLevel(GEMINI_LOW_TO_HIGH),
+            },
+            ModelOverride {
+                model: "gemini-4-argon",
+                prefix: true,
+                protocol: Protocol::Gemini,
+                thinking: Thinking::GeminiLevel(GEMINI_LOW_TO_HIGH),
+            },
+            ModelOverride {
+                model: "gemini-4",
+                prefix: true,
+                protocol: Protocol::Gemini,
+                thinking: Thinking::GeminiLevel(GEMINI_4_LEVELS),
+            },
+        ],
         key_target: Some("ocr_trans/google-gemini-api-key"),
         key_file: Some("gemini.txt"),
         key_env: None,
@@ -262,6 +356,21 @@ impl Provider {
             .map_or(self.thinking, |rule| rule.thinking)
     }
 
+    /// Effort values the model documents for an OpenAI-style `reasoning_effort`.
+    /// `None` means the range is unknown, so the requested level is forwarded as-is.
+    pub(crate) fn reasoning_efforts(&self, model: &str) -> Option<&'static [&'static str]> {
+        let model = model.trim().to_lowercase();
+        if self.name == "Cerebras" {
+            if model.contains("gpt-oss") {
+                return Some(CEREBRAS_GPT_OSS_LEVELS);
+            }
+            if model.contains("gemma") {
+                return Some(CEREBRAS_GEMMA_LEVELS);
+            }
+        }
+        None
+    }
+
     pub(crate) fn model_options(&self, saved: &str, legacy_model: &str) -> (Vec<String>, usize) {
         let mut models: Vec<String> = self.models.iter().map(|model| (*model).into()).collect();
         if self.name == PROVIDER_LMSTUDIO
@@ -318,9 +427,60 @@ mod tests {
             provider("OpenCode Zen").thinking("mimo-v2.5"),
             Thinking::ReasoningEffort
         );
+        let gemini = provider("Google Gemini");
         assert_eq!(
-            provider("Google Gemini").thinking("gemini-2.5-flash"),
-            Thinking::GeminiBudget
+            gemini.thinking("gemini-2.5-flash"),
+            Thinking::GeminiBudget {
+                max: GEMINI_25_FLASH_MAX_BUDGET,
+                can_disable: true
+            }
         );
+        assert_eq!(
+            gemini.thinking("gemini-2.5-pro"),
+            Thinking::GeminiBudget {
+                max: GEMINI_25_PRO_MAX_BUDGET,
+                can_disable: false
+            }
+        );
+        assert_eq!(
+            gemini.thinking("gemma-4-31b-it"),
+            Thinking::GeminiLevel(GEMMA_LEVELS)
+        );
+        assert_eq!(
+            gemini.thinking("gemini-3-pro-preview"),
+            Thinking::GeminiLevel(GEMINI_PRO_LEVELS)
+        );
+        assert_eq!(
+            gemini.thinking("gemini-4-hydrogen"),
+            Thinking::GeminiLevel(GEMINI_4_LEVELS)
+        );
+        assert_eq!(
+            gemini.thinking("gemini-4-carbon"),
+            Thinking::GeminiLevel(GEMINI_LOW_TO_HIGH)
+        );
+        assert_eq!(
+            provider("Cerebras").reasoning_efforts("gpt-oss-120b"),
+            Some(CEREBRAS_GPT_OSS_LEVELS)
+        );
+        assert_eq!(
+            provider("Cerebras").reasoning_efforts("gemma-4-31b"),
+            Some(CEREBRAS_GEMMA_LEVELS)
+        );
+        assert_eq!(provider("Cerebras").reasoning_efforts("zai-glm-4.7"), None);
+    }
+
+    #[test]
+    fn nearest_level_keeps_supported_values_and_moves_unsupported_ones() {
+        for level in GEMMA_LEVELS {
+            assert_eq!(nearest_level(GEMMA_LEVELS, level), Some(*level));
+        }
+        assert_eq!(nearest_level(GEMMA_LEVELS, "none"), Some("minimal"));
+        assert_eq!(nearest_level(GEMMA_LEVELS, "low"), Some("minimal"));
+        assert_eq!(nearest_level(GEMMA_LEVELS, "medium"), Some("high"));
+        assert_eq!(nearest_level(GEMINI_4_LEVELS, "xhigh"), Some("xhigh"));
+        assert_eq!(nearest_level(GEMINI_FLASH_LEVELS, "xhigh"), Some("high"));
+        assert_eq!(nearest_level(GEMINI_FLASH_LEVELS, "max"), Some("high"));
+        assert_eq!(nearest_level(GEMINI_PRO_LEVELS, "medium"), Some("high"));
+        assert_eq!(nearest_level(GEMINI_FLASH_LEVELS, "default"), None);
     }
 }
