@@ -352,14 +352,16 @@ impl ApiClient {
         }
 
         if self.is_opencode_deepseek_model() {
-            // DeepSeek disables reasoning through thinking.type, while both OpenCode
-            // gateways have accepted reasoning_effort "none"; send both fields.
+            // Chat Completions disables reasoning with thinking.type and rejects
+            // reasoning_effort "none" (HTTP 400), so omit the effort when disabling.
             payload["thinking"] = if level == "none" {
                 serde_json::json!({ "type": "disabled" })
             } else {
                 serde_json::json!({ "type": "enabled" })
             };
-            payload["reasoning_effort"] = serde_json::Value::String(level);
+            if level != "none" {
+                payload["reasoning_effort"] = serde_json::Value::String(level);
+            }
             return;
         }
 
@@ -825,7 +827,8 @@ mod tests {
         client.thinking_level = "none".into();
         let payload = client.request_payload(&Input::Text("hello"));
         assert_eq!(payload["thinking"]["type"], "disabled");
-        assert_eq!(payload["reasoning_effort"], "none");
+        // Chat Completions rejects reasoning_effort "none", so it must be omitted.
+        assert!(payload.get("reasoning_effort").is_none());
         client.thinking_level = "minimal".into();
         let payload = client.request_payload(&Input::Text("hello"));
         assert_eq!(payload["thinking"]["type"], "enabled");
@@ -834,7 +837,7 @@ mod tests {
         client.thinking_level = "disable".into();
         let payload = client.request_payload(&Input::Text("hello"));
         assert_eq!(payload["thinking"]["type"], "disabled");
-        assert_eq!(payload["reasoning_effort"], "none");
+        assert!(payload.get("reasoning_effort").is_none());
         client.thinking_level = "medium".into();
         let payload = client.request_payload(&Input::Text("hello"));
         assert_eq!(payload["thinking"]["type"], "enabled");
