@@ -800,6 +800,11 @@ pub(crate) fn prepare_selection_window(
         .set_size(physical_window_size(width, height));
 
     let should_initialize = !*selection_initialized.lock().unwrap();
+    #[cfg(target_os = "windows")]
+    let transition_guard = {
+        selection.set_selector_title(win_utils::SELECTOR_TITLE.into());
+        win_utils::suppress_selector_transition()
+    };
     if let Err(error) = selection.show() {
         log::error!("Failed to show selection window: {error:?}");
         hide_selection_window(selection, state);
@@ -825,6 +830,8 @@ pub(crate) fn prepare_selection_window(
     let selection_weak = selection.as_weak();
     let state_after_show = state.clone();
     slint::Timer::single_shot(Duration::from_millis(32), move || {
+        #[cfg(target_os = "windows")]
+        drop(transition_guard);
         let Some(selection) = selection_weak.upgrade().filter(|s| s.window().is_visible()) else {
             return;
         };

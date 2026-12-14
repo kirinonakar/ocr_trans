@@ -379,16 +379,115 @@ pub fn set_exclude_from_capture(hwnd: windows::Win32::Foundation::HWND) {
     }
 }
 
+pub(crate) const SELECTOR_TITLE: &str = "OCR Trans - 영역 선택";
+
+#[cfg(test)]
+thread_local! {
+    static SELECTOR_TRANSITION_APPLIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Winit can create the HWND on the next event-loop pass. Catch its first show
+/// on this UI thread, before Windows starts the opening transition.
+pub(crate) fn suppress_selector_transition() -> impl Drop {
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, GetWindowTextW, SetWindowsHookExW, UnhookWindowsHookEx, CWPSTRUCT,
+        HC_ACTION, HHOOK, WH_CALLWNDPROC, WM_SHOWWINDOW,
+    };
+
+    struct Guard(Option<HHOOK>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(hook) = self.0 {
+                unsafe {
+                    let _ = UnhookWindowsHookEx(hook);
+                }
+            }
+        }
+    }
+
+    unsafe extern "system" fn before_message(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if code == HC_ACTION as i32 {
+            // WH_CALLWNDPROC supplies a CWPSTRUCT for the duration of this callback.
+            let msg = &*(lp.0 as *const CWPSTRUCT);
+            if msg.message == WM_SHOWWINDOW && msg.wParam.0 != 0 {
+                let mut title = [0u16; 64];
+                let len = GetWindowTextW(msg.hwnd, &mut title) as usize;
+                if title[..len]
+                    .iter()
+                    .copied()
+                    .eq(SELECTOR_TITLE.encode_utf16())
+                {
+                    let _applied = disable_window_transitions(msg.hwnd);
+                    #[cfg(test)]
+                    SELECTOR_TRANSITION_APPLIED.set(_applied);
+                }
+            }
+        }
+        CallNextHookEx(None, code, wp, lp)
+    }
+
+    let hook = unsafe {
+        SetWindowsHookExW(
+            WH_CALLWNDPROC,
+            Some(before_message),
+            None,
+            GetCurrentThreadId(),
+        )
+    };
+    if let Err(error) = &hook {
+        log::warn!("Could not suppress selector opening transition: {error}");
+    }
+    Guard(hook.ok())
+}
+
+#[test]
+fn selector_transitions_are_disabled_before_display() {
+    use windows::core::{w, HSTRING};
+    use windows::Win32::UI::WindowsAndMessaging::WM_SHOWWINDOW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    let _guard = suppress_selector_transition();
+    for (title, expected) in [("Other", false), (SELECTOR_TITLE, true), (SELECTOR_TITLE, true)] {
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                &HSTRING::from(title),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            // Exercise the pre-show hook without making a window visible.
+            SELECTOR_TRANSITION_APPLIED.set(false);
+            let _ = SendMessageW(hwnd, WM_SHOWWINDOW, Some(WPARAM(1)), None);
+            DestroyWindow(hwnd).unwrap();
+            assert_eq!(SELECTOR_TRANSITION_APPLIED.get(), expected, "{title}");
+        }
+    }
+}
+
 /// Disables window transitions (animations like fade/slide) for the given window.
-pub fn disable_window_transitions(hwnd: HWND) {
+pub fn disable_window_transitions(hwnd: HWND) -> bool {
     unsafe {
         let value = 1i32;
-        let _ = DwmSetWindowAttribute(
+        DwmSetWindowAttribute(
             hwnd,
             DWMWA_TRANSITIONS_FORCEDISABLED,
             &value as *const _ as *const _,
             std::mem::size_of::<i32>() as u32,
-        );
+        )
+        .is_ok()
     }
 }
 

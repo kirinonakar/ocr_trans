@@ -1,6 +1,8 @@
 // Desktop region/window selection, pixel color picking, ruler, and magnifier.
 
 export component SelectionWindow inherits Window {
+    in property <string> selector-title;
+    title: selector-title;
     always-on-top: true;
     background: black;
     no-frame: true;
