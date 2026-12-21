@@ -572,7 +572,20 @@ pub(crate) fn configure_recording_border_native_window(border: &RecordingBorderW
     });
 }
 
+fn recording_border_bounds(rect: capture::CaptureRect, stroke: f32) -> capture::CaptureRect {
+    // Slint draws inside the window. Keep the stroke and one pixel of rounding
+    // clearance outside the exact source rectangle read by both ddagrab and GDI.
+    let margin = stroke.ceil() as i32 + 1;
+    capture::CaptureRect {
+        x: rect.x - margin,
+        y: rect.y - margin,
+        width: rect.width + 2 * margin,
+        height: rect.height + 2 * margin,
+    }
+}
+
 pub(crate) fn display_recording_border(border: &RecordingBorderWindow, rect: capture::CaptureRect) {
+    let rect = recording_border_bounds(rect, border.get_stroke());
     let position = slint::WindowPosition::Physical(slint::PhysicalPosition::new(rect.x, rect.y));
     let size = slint::WindowSize::Physical(slint::PhysicalSize::new(
         rect.width.max(1) as u32,
@@ -1530,6 +1543,19 @@ mod tests {
         assert_eq!(*preview.get_pixel(4, 4), Rgba([0, 0, 0, 255]));
         assert_eq!(*preview.get_pixel(0, 0), Rgba([15, 23, 42, 255]));
         assert_eq!(*preview.get_pixel(8, 8), Rgba([4, 4, 0, 255]));
+    }
+
+    #[test]
+    fn recording_border_leaves_all_four_capture_edges_clear() {
+        let rect = crate::capture::CaptureRect { x: -1920, y: -100, width: 1280, height: 720 };
+        for stroke in [2.0_f32, 2.5, 4.0] {
+            let outer = super::recording_border_bounds(rect, stroke);
+            let inset = stroke.ceil() as i32;
+            assert!(outer.x + inset < rect.x);
+            assert!(outer.y + inset < rect.y);
+            assert!(outer.x + outer.width - inset > rect.x + rect.width);
+            assert!(outer.y + outer.height - inset > rect.y + rect.height);
+        }
     }
 
     #[test]

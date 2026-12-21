@@ -111,6 +111,7 @@ export component RecordingBorderWindow inherits Window {
     no-frame: true;
     background: transparent;
     in-out property <color> border_color: #ef4444;
+    out property <physical-length> stroke: 2phx;
 
     Rectangle {
         x: 0px;
@@ -118,7 +119,7 @@ export component RecordingBorderWindow inherits Window {
         width: 100%;
         height: 100%;
         background: transparent;
-        border-width: 2px;
+        border-width: root.stroke;
         border-color: border_color;
     }
 }
