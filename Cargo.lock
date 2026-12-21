@@ -4176,6 +4176,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "skia-safe",
  "slint",
  "slint-build",
  "tokio",

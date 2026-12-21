@@ -38,14 +38,26 @@ pub(crate) fn start(
         let mut history = Vec::new();
         let mut halted = false;
         loop {
-            // Subscribe before the snapshot, so a stop between the snapshot and select cannot
-            // be lost. Revisions also reject callbacks that were already queued on Slint.
-            let mut cancel = control.subscribe();
-            let (running, rect, client, glossary, interval, revision) = {
+            let (rect, client, glossary, interval, revision, mut cancel) = {
                 let state = state_for_worker.lock().unwrap();
+                // Snapshot and subscribe under the same lock used by start/stop callbacks.
+                let revision = control.revision();
+                if revision != observed_revision {
+                    gate = ChangeGate::default();
+                    failures = 0;
+                    history.clear();
+                    halted = false;
+                    observed_revision = revision;
+                }
+                let Some(rect) = state.capture_rect.filter(|_| state.is_running && !halted) else {
+                    drop(state);
+                    gate = ChangeGate::default();
+                    history.clear();
+                    control.wait_for_change(revision);
+                    continue;
+                };
                 (
-                    state.is_running,
-                    state.capture_rect,
+                    rect,
                     api::ApiClient::new(
                         http_worker.clone(),
                         state.api_endpoint.clone(),
@@ -58,20 +70,10 @@ pub(crate) fn start(
                     ),
                     state.translation_glossary.clone(),
                     state.interval_sec,
-                    control.revision(),
+                    revision,
+                    control.subscribe(),
                 )
             };
-            if revision != observed_revision {
-                gate = ChangeGate::default();
-                failures = 0;
-                history.clear();
-                halted = false;
-                observed_revision = revision;
-            }
-            if !running || rect.is_none() || halted {
-                control.wait(revision, Duration::from_secs(60));
-                continue;
-            }
             let one_shot = interval <= 0.01;
             let interval = if interval.is_finite() {
                 interval.clamp(0.1, 3600.0)
@@ -79,7 +81,7 @@ pub(crate) fn start(
                 1.0
             };
             let mut delay = Duration::from_secs_f32(interval);
-            match capture::capture_area(&rect.unwrap(), &None) {
+            match capture::capture_area(&rect, &None) {
                 Ok(image) => {
                     if let Some(colors) = crate::overlay_style::source_colors(&image) {
                         queue_source_colors(
@@ -179,7 +181,9 @@ pub(crate) fn start(
                                     text.as_deref().unwrap_or_default(),
                                     &translated,
                                 );
-                                gate.accept(text, image);
+                                if !one_shot {
+                                    gate.accept(text, image);
+                                }
                                 failures = 0;
                                 queue_worker_result(
                                     &state_for_worker,
@@ -264,6 +268,9 @@ pub(crate) fn start(
         if event.state != global_hotkey::HotKeyState::Pressed {
             continue;
         }
+
+        // Wake the paused overlay and lifecycle guards before dispatching the shortcut.
+        let _ = slint::invoke_from_event_loop(crate::lifecycle::wake_ui);
 
         // Resolve the current bindings on every event so shortcuts stay in sync after the
         // settings window re-registers them.
@@ -523,6 +530,7 @@ fn queue_worker_result(
             }
             if one_shot {
                 state.is_running = false;
+                state.worker_control.signal();
             }
         }
         let Some(main) = mw.upgrade() else {

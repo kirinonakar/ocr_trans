@@ -159,6 +159,21 @@ pub(crate) async fn run(
         hotkey_state,
     );
 
+    // Keep the translation overlay above applications that run in fullscreen mode. The guard
+    // re-applies the topmost window band while another process owns a fullscreen foreground
+    // window, and the timer stays alive until the event loop exits.
+    #[cfg(target_os = "windows")]
+    let topmost = start_overlay_topmost_guard(
+        overlay_window.as_weak(),
+        textbox_window.as_weak(),
+        selection_window.as_weak(),
+    );
+
+    // Slint refreshes hover only on pointer moves, so the overlay's close button follows the real
+    // cursor position instead of a stale hover left over from the previous draw.
+    #[cfg(target_os = "windows")]
+    let pointer = start_overlay_pointer_guard(overlay_window.as_weak());
+
     let _lifecycle = crate::lifecycle::register_callbacks(
         instance,
         &main_window,
@@ -168,22 +183,8 @@ pub(crate) async fn run(
         state,
         recorder_slot.clone(),
         &recording_border_window,
+        [topmost, pointer],
     );
-
-    // Keep the translation overlay above applications that run in fullscreen mode. The guard
-    // re-applies the topmost window band while another process owns a fullscreen foreground
-    // window, and the timer stays alive until the event loop exits.
-    #[cfg(target_os = "windows")]
-    let _overlay_topmost_guard = start_overlay_topmost_guard(
-        overlay_window.as_weak(),
-        textbox_window.as_weak(),
-        selection_window.as_weak(),
-    );
-
-    // Slint refreshes hover only on pointer moves, so the overlay's close button follows the real
-    // cursor position instead of a stale hover left over from the previous draw.
-    #[cfg(target_os = "windows")]
-    let _overlay_pointer_guard = start_overlay_pointer_guard(overlay_window.as_weak());
 
     if !start_in_tray {
         main_window.show()?;

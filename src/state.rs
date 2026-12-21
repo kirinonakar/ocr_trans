@@ -87,6 +87,11 @@ impl WorkerControl {
         self.changed.subscribe()
     }
 
+    pub(crate) fn wait_for_change(&self, revision: u64) {
+        let guard = self.revision.lock().unwrap();
+        drop(self.wake.wait_while(guard, |value| *value == revision).unwrap());
+    }
+
     pub(crate) fn wait(&self, revision: u64, duration: Duration) {
         let guard = self.revision.lock().unwrap();
         let _ = self
@@ -118,7 +123,7 @@ mod tests {
         worker.join().unwrap();
         // Signaling before wait() also returns immediately.
         let started = Instant::now();
-        control.wait(revision, Duration::from_secs(60));
+        control.wait_for_change(revision);
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

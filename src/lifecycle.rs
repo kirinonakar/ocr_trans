@@ -144,6 +144,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         };
         if let Some(action) = action {
             state.actions.borrow_mut().push_back(action);
+            // The broker already runs on the UI thread. Only restart timers here,
+            // leaving the queued action for dispatch outside the window procedure.
+            wake_ui();
             // GetMessage can dispatch a sent message and then keep waiting. A posted message
             // lets the cold tray loop process the queued action outside this window procedure.
             let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
@@ -424,6 +427,63 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+thread_local! {
+    static UI_TIMERS: RefCell<std::rc::Weak<UiTimers>> = const { RefCell::new(std::rc::Weak::new()) };
+}
+
+pub(crate) struct UiTimers {
+    lifecycle: slint::Timer,
+    overlay: [slint::Timer; 2],
+    activity: Cell<bool>,
+}
+
+impl UiTimers {
+    fn pause(&self) {
+        self.lifecycle.stop();
+        for timer in &self.overlay {
+            timer.stop();
+        }
+    }
+
+    fn resume(&self) {
+        self.activity.set(true);
+        if !self.lifecycle.running() {
+            self.lifecycle.restart();
+            for timer in &self.overlay {
+                timer.restart();
+            }
+        }
+    }
+}
+
+pub(crate) fn wake_ui() {
+    if let Some(timers) = UI_TIMERS.with(|slot| slot.borrow().upgrade()) {
+        timers.resume();
+    }
+}
+
+fn release_idle_memory() {
+    use windows::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
+
+    skia_safe::graphics::purge_all_caches();
+    // HEAP_OPTIMIZE_RESOURCES_INFORMATION from winnt.h (version 1, flags 0).
+    // A null heap requests decommit of unused pages across the process heaps.
+    let options = [1u32, 0];
+    unsafe {
+        if let Err(error) = HeapSetInformation(
+            None,
+            HeapOptimizeResources,
+            Some(options.as_ptr().cast()),
+            std::mem::size_of_val(&options),
+        ) {
+            log::debug!("Unable to compact idle heaps: {error}");
+        }
+        if let Err(error) = K32EmptyWorkingSet(GetCurrentProcess()).ok() {
+            log::debug!("Unable to trim the tray working set: {error}");
+        }
+    }
+}
+
 const TRAY_IDLE_DELAY: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
@@ -453,6 +513,13 @@ impl TrayIdleMemory {
 fn any_native_window_visible() -> bool {
     unsafe extern "system" fn visit(hwnd: HWND, found: LPARAM) -> BOOL {
         if IsWindowVisible(hwnd).as_bool() {
+            // Winit 0.30 sets WS_VISIBLE on its event target to receive WM_PAINT.
+            // Windows can give that nominally zero-sized window a nonempty frame.
+            let mut class = [0u16; 64];
+            let len = GetClassNameW(hwnd, &mut class) as usize;
+            if class[..len].iter().copied().eq("Winit Thread Event Target".encode_utf16()) {
+                return BOOL(1);
+            }
             *(found.0 as *mut bool) = true;
             return BOOL(0);
         }
@@ -460,7 +527,6 @@ fn any_native_window_visible() -> bool {
     }
 
     let mut found = false;
-    // Include secondary windows and native dialogs owned by the UI thread.
     unsafe {
         let _ = EnumThreadWindows(
             GetCurrentThreadId(),
@@ -537,7 +603,8 @@ pub(crate) fn register_callbacks(
     state: Arc<Mutex<crate::state::AppState>>,
     recorder: Arc<Mutex<Option<crate::capture::ScreenRecorder>>>,
     border: &RecordingBorderWindow,
-) -> slint::Timer {
+    overlay: [slint::Timer; 2],
+) -> Rc<UiTimers> {
     let host = Rc::new(host);
     let settings = crate::settings::load_app_settings();
     main.set_single_instance(settings.single_instance);
@@ -656,17 +723,24 @@ pub(crate) fn register_callbacks(
     let frame = frame.as_weak();
     let shortcuts = shortcuts.as_weak();
     let border = border.as_weak();
-    let timer = slint::Timer::default();
+    let timers = Rc::new(UiTimers {
+        lifecycle: slint::Timer::default(),
+        overlay,
+        activity: Cell::new(false),
+    });
+    let weak_timers = Rc::downgrade(&timers);
+    UI_TIMERS.with(|slot| slot.replace(weak_timers.clone()));
     let mut idle_memory = TrayIdleMemory::default();
     let mut next_memory_check = Instant::now();
-    timer.start(
+    timers.lifecycle.start(
         slint::TimerMode::Repeated,
         Duration::from_millis(50),
         move || {
+            let Some(timers) = weak_timers.upgrade() else { return };
             let actions = host.take_actions();
             let now = Instant::now();
             let closed = just_closed.replace(false);
-            if !actions.is_empty() || closed {
+            if timers.activity.replace(false) || !actions.is_empty() || closed {
                 idle_memory = TrayIdleMemory::default();
             } else if now >= next_memory_check {
                 next_memory_check = now + Duration::from_secs(1);
@@ -683,11 +757,8 @@ pub(crate) fn register_callbacks(
                 };
                 let idle = host.state.tray_added.get() && !busy && !any_native_window_visible();
                 if idle_memory.should_trim(idle, now, last_job) {
-                    // Give unused resident pages back to Windows once per idle period.
-                    // The tray broker, hotkey registrations and session state stay alive.
-                    if let Err(error) = unsafe { K32EmptyWorkingSet(GetCurrentProcess()).ok() } {
-                        log::debug!("Unable to trim the tray working set: {error}");
-                    }
+                    timers.pause();
+                    release_idle_memory();
                 }
             }
             for action in actions {
@@ -787,7 +858,7 @@ pub(crate) fn register_callbacks(
             }
         },
     );
-    timer
+    timers
 }
 
 #[cfg(test)]
@@ -925,6 +996,49 @@ mod tests {
         host.state.actions.borrow_mut().push_back(Action::Exit);
         assert!(!host.wait_in_tray().unwrap());
         assert!(host.take_actions().is_empty());
+    }
+
+    #[test]
+    fn winit_event_target_allows_idle_and_native_activation_resumes_timers() {
+        let host = NativeHost::create(None).unwrap();
+        let backend = i_slint_backend_winit::Backend::builder().build().unwrap();
+        slint::platform::set_platform(Box::new(backend)).unwrap();
+        let _main = MainWindow::new().unwrap();
+        assert!(!any_native_window_visible());
+
+        let timers = Rc::new(UiTimers {
+            lifecycle: slint::Timer::default(),
+            overlay: Default::default(),
+            activity: Cell::new(false),
+        });
+        UI_TIMERS.with(|slot| slot.replace(Rc::downgrade(&timers)));
+        let all = [&timers.lifecycle, &timers.overlay[0], &timers.overlay[1]];
+        let ticks = Rc::new(Cell::new(0));
+        for timer in all {
+            let ticks = ticks.clone();
+            timer.start(slint::TimerMode::Repeated, Duration::from_millis(10), move || {
+                ticks.set(ticks.get() + 1);
+                if ticks.get() == 3 {
+                    slint::quit_event_loop().unwrap();
+                }
+            });
+        }
+        timers.pause();
+        assert!(all.iter().all(|timer| !timer.running()));
+        unsafe {
+            PostMessageW(Some(host.hwnd), ACTIVATE, WPARAM(0), LPARAM(0)).unwrap();
+        }
+        slint::Timer::single_shot(Duration::from_secs(2), || {
+            slint::quit_event_loop().unwrap();
+        });
+        slint::run_event_loop_until_quit().unwrap();
+        assert_eq!(host.take_actions(), [Action::Restore]);
+        assert!(ticks.get() >= 3);
+        assert!(all.iter().all(|timer| timer.running()));
+        assert!(timers.activity.replace(false));
+        timers.pause();
+        wake_ui();
+        assert!(all.iter().all(|timer| timer.running()));
     }
 
     #[test]
