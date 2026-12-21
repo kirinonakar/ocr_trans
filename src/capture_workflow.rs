@@ -329,6 +329,7 @@ pub(crate) fn start_overlay_topmost_guard(
     textbox: slint::Weak<TextboxWindow>,
     selection: slint::Weak<SelectionWindow>,
     recording_border: slint::Weak<RecordingBorderWindow>,
+    toolbar: slint::Weak<CaptureToolbarWindow>,
 ) -> slint::Timer {
     let timer = slint::Timer::default();
     timer.start(
@@ -350,19 +351,21 @@ pub(crate) fn start_overlay_topmost_guard(
             }
             let overlay = overlay.upgrade().filter(|window| window.window().is_visible());
             let textbox = textbox.upgrade().filter(|window| window.window().is_visible());
-            if overlay.is_none() && textbox.is_none() {
-                return;
-            }
             // A fullscreen application orders itself above the topmost band, so re-insert the band
             // at the top then. Otherwise the band is only restored when it is missing altogether:
             // hiding these windows destroys their native windows, and Slint does not forward
             // `always-on-top` to the one it re-creates on the next show.
-            let force_raise = win_utils::foreground_app_is_fullscreen();
+            let force_raise = (overlay.is_some() || textbox.is_some())
+                && win_utils::foreground_app_is_fullscreen();
             if let Some(overlay) = overlay {
                 reassert_topmost(overlay.window(), force_raise);
             }
             if let Some(textbox) = textbox {
                 reassert_topmost(textbox.window(), force_raise);
+            }
+            // Raise the controls last, even if another topmost window moved above them.
+            if let Some(toolbar) = toolbar.upgrade().filter(|t| t.window().is_visible()) {
+                reassert_topmost(toolbar.window(), true);
             }
         },
     );
@@ -450,6 +453,7 @@ pub(crate) fn configure_capture_toolbar_native_window(toolbar: &CaptureToolbarWi
         win_utils::set_tool_window(hwnd, true);
         win_utils::set_exclude_from_capture(hwnd);
         win_utils::disable_window_transitions(hwnd);
+        win_utils::set_topmost(hwnd);
     });
 }
 
@@ -1350,6 +1354,10 @@ pub(crate) async fn run_toolbar_action(
                 toolbar.set_recording_paused(false);
                 toolbar.set_recording_elapsed("00:00".into());
                 set_capture_toolbar_status(&toolbar, String::new());
+                #[cfg(target_os = "windows")]
+                if toolbar.window().is_visible() {
+                    reassert_topmost(toolbar.window(), true);
+                }
                 spawn_recording_clock(toolbar.as_weak(), state);
                 Ok("Recording started".to_string())
             }

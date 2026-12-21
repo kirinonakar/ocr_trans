@@ -483,11 +483,22 @@ export component CaptureToolbarWindow inherits Window {
             }
             Text {
                 text: recording_elapsed;
+                horizontal-stretch: 0;
                 font-family: "Consolas";
                 font-size: 16px;
                 font-weight: 650;
                 color: dark_theme ? #f8fafc : #111827;
                 vertical-alignment: center;
+            }
+            // Keep all flexible space before the controls, even during pause/resume.
+            Text {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                text: recording_transition ? (recording_paused ? "Resuming…" : "Pausing…")
+                    : (recording_paused ? status_text : "");
+                color: dark_theme ? #f8fafc : #111827;
+                vertical-alignment: center;
+                overflow: elide;
             }
             ToolbarButton {
                 icon: recording_paused ? @image-url("../icons/play.svg") : @image-url("../icons/pause.svg");
@@ -511,13 +522,6 @@ export component CaptureToolbarWindow inherits Window {
                     tooltip_visibility_changed(value);
                 }
                 pressed => { stop_recording_clicked(); }
-            }
-            if (recording_transition || recording_paused) : Text {
-                text: recording_transition ? (recording_paused ? "Resuming…" : "Pausing…")
-                    : (status_text != "" ? status_text : "Paused");
-                color: dark_theme ? #f8fafc : #111827;
-                vertical-alignment: center;
-                overflow: elide;
             }
             }
         }

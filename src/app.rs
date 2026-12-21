@@ -159,15 +159,14 @@ pub(crate) async fn run(
         hotkey_state,
     );
 
-    // Keep the translation overlay above applications that run in fullscreen mode. The guard
-    // re-applies the topmost window band while another process owns a fullscreen foreground
-    // window, and the timer stays alive until the event loop exits.
+    // Keep visible overlays and capture controls above other applications.
     #[cfg(target_os = "windows")]
     let topmost = start_overlay_topmost_guard(
         overlay_window.as_weak(),
         textbox_window.as_weak(),
         selection_window.as_weak(),
         recording_border_window.as_weak(),
+        capture_toolbar.as_weak(),
     );
 
     // Slint refreshes hover only on pointer moves, so the overlay's close button follows the real
