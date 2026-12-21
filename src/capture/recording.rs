@@ -12,7 +12,7 @@ use self::video::ddagrab_config;
 use self::video::record_frames;
 use super::{capture_area, CaptureRect};
 use anyhow::{Context, Result};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{
@@ -57,9 +57,8 @@ impl ScreenRecorder {
             Ok(recorder) => Ok(recorder),
             Err(error) => {
                 log::warn!("Hardware recording unavailable, retrying with software: {error:?}");
-                Self::start_with_backend(rect, path, fps, false).with_context(|| {
-                    format!("Software recording failed after initial attempt: {error}")
-                })
+                Self::start_with_backend(rect, path, fps, false)
+                    .context("Software recording failed")
             }
         }
     }
@@ -136,7 +135,18 @@ impl ScreenRecorder {
             // terminal window while recording from the toolbar.
             ffmpeg.creation_flags(0x0800_0000);
         }
-        ffmpeg.args(["-y", "-loglevel", "error", "-fflags", "+genpts"]);
+        ffmpeg.args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-fflags",
+            "+genpts",
+            "-stats_period",
+            "0.1",
+            "-progress",
+            "pipe:1",
+        ]);
+        // FFmpeg 9.1 only accepts -thread_queue_size on outputs. Use input defaults.
         #[cfg(target_os = "windows")]
         if let Some(config) = ddagrab.as_ref() {
             ffmpeg.args(["-f", "lavfi", "-i", config.input_filter.as_str()]);
@@ -151,8 +161,6 @@ impl ScreenRecorder {
                 "32k",
                 "-analyzeduration",
                 "0",
-                "-thread_queue_size",
-                "1024",
                 "-f",
                 "rawvideo",
                 "-pixel_format",
@@ -171,8 +179,6 @@ impl ScreenRecorder {
             "32k",
             "-analyzeduration",
             "0",
-            "-thread_queue_size",
-            "1024",
             "-f",
             "rawvideo",
             "-pixel_format",
@@ -192,8 +198,9 @@ impl ScreenRecorder {
             let audio_sample_rate = audio_format.sample_rate.to_string();
             let audio_channels = audio_format.channels.to_string();
             ffmpeg.args([
-                "-thread_queue_size",
-                "1024",
+                // The PCM format is known. Avoid buffering seconds of audio before opening NVENC.
+                "-probesize",
+                "4096",
                 "-f",
                 audio_format.raw_format.ffmpeg_name(),
                 "-ar",
@@ -260,12 +267,30 @@ impl ScreenRecorder {
         let mut child = ffmpeg
             .arg(&path)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .context(
                 "Could not start FFmpeg. Place ffmpeg.exe beside the app or install it on PATH.",
             )?;
+        let mut progress = BufReader::new(child.stdout.take().expect("piped FFmpeg progress"));
+        let (ready, startup) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut line = String::new();
+            while let Ok(1..) = progress.read_line(&mut line) {
+                if line
+                    .strip_prefix("frame=")
+                    .and_then(|n| n.trim().parse::<u64>().ok())
+                    .is_some_and(|n| n > 0)
+                {
+                    let _ = ready.send(());
+                    // Keep draining the pipe so later progress reports never block encoding.
+                    let _ = std::io::copy(&mut progress, &mut std::io::sink());
+                    break;
+                }
+                line.clear();
+            }
+        });
         let mut ffmpeg_stderr = child.stderr.take().map(|mut stderr| {
             thread::spawn(move || {
                 let mut output = Vec::new();
@@ -300,19 +325,13 @@ impl ScreenRecorder {
             (None, Some(stdin))
         } else {
             let initial_frame = first_frame.expect("raw capture always has a validated frame");
-            if let Err(error) = stdin.write_all(&initial_frame) {
-                stop.store(true, Ordering::Relaxed);
-                let _ = child.kill();
-                if let Some(audio_worker) = audio_worker.take() {
-                    let _ = audio_worker.join();
-                }
-                let _ = child.wait();
-                anyhow::bail!("FFmpeg closed before recording started: {error}");
-            }
             let worker_stop = stop.clone();
             let worker_paused = paused.clone();
             let interval = Duration::from_secs_f64(1.0 / fps as f64);
             let worker = thread::spawn(move || {
+                if stdin.write_all(&initial_frame).is_err() {
+                    return;
+                }
                 record_frames(
                     &mut stdin,
                     rect,
@@ -325,12 +344,13 @@ impl ScreenRecorder {
             (Some(worker), None)
         };
 
-        // FFmpeg used to fail asynchronously (missing encoder, bad input, etc.) while start()
-        // still returned success. Give it enough time to initialize and surface the real error.
-        thread::sleep(Duration::from_millis(350));
-        if let Some(status) = child.try_wait().context("Failed to check FFmpeg startup")? {
+        // NVENC can fail after input probing. Wait for an encoded frame before committing.
+        let result = startup.recv_timeout(Duration::from_secs(6));
+        if result.is_err() || !matches!(child.try_wait(), Ok(None)) {
             stop.store(true, Ordering::Relaxed);
             control_stdin.take();
+            let _ = child.kill();
+            let _ = child.wait();
             if let Some(worker) = worker.take() {
                 let _ = worker.join();
             }
@@ -341,7 +361,12 @@ impl ScreenRecorder {
                 .take()
                 .and_then(|reader| reader.join().ok())
                 .filter(|message| !message.is_empty())
-                .unwrap_or_else(|| format!("FFmpeg exited with {status}"));
+                .unwrap_or_else(|| match result {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        "Timed out waiting for the first encoded frame".to_string()
+                    }
+                    _ => "FFmpeg exited during initialization".to_string(),
+                });
             anyhow::bail!("FFmpeg could not start recording: {diagnostic}");
         }
 
@@ -452,4 +477,52 @@ impl Drop for ScreenRecorder {
             }
         }
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "requires an interactive Windows desktop and FFmpeg"]
+fn recording_smoke() -> Result<()> {
+    for (width, height) in [(320, 240), (32, 32)] {
+        let path = std::env::temp_dir().join(format!("ocr-{}.mp4", uuid::Uuid::new_v4()));
+        let start = std::time::Instant::now();
+        let result = (|| -> Result<()> {
+            let recorder = ScreenRecorder::start(
+                CaptureRect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                },
+                path.clone(),
+                30,
+            )?;
+            eprintln!(
+                "size={width}x{height}, ddagrab={}, started at {:?}",
+                recorder.control_stdin.is_some(),
+                start.elapsed()
+            );
+            thread::sleep(Duration::from_millis(1800));
+            recorder.stop()?;
+            let output = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "stream=codec_name,nb_frames,duration",
+                ])
+                .arg(&path)
+                .output()?;
+            let streams = String::from_utf8_lossy(&output.stdout);
+            eprintln!("{streams}");
+            anyhow::ensure!(
+                output.status.success() && streams.contains("h264"),
+                "invalid video"
+            );
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(path);
+        result?;
+    }
+    Ok(())
 }

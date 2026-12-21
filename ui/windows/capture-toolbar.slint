@@ -29,6 +29,7 @@ export component CaptureToolbarWindow inherits Window {
     in-out property <bool> record_mode: false;
     in-out property <bool> frame_mode: false;
     in-out property <bool> recording: false;
+    in-out property <bool> recording_starting: false;
     in-out property <bool> recording_paused: false;
     in-out property <bool> textbox_visible: false;
     in-out property <bool> dark_theme: false;
@@ -85,7 +86,16 @@ export component CaptureToolbarWindow inherits Window {
             border-color: transparent;
             // Keep the area outside the rounded toolbar fully transparent.
 
-        if (!recording) : HorizontalLayout {
+        if (recording_starting) : Text {
+            width: 100%;
+            height: 48px;
+            text: "Starting recording…";
+            color: dark_theme ? #e2e8f0 : #334155;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        if (!recording && !recording_starting) : HorizontalLayout {
             x: 0px;
             y: 0px;
             width: 100%;

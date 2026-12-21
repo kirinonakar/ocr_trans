@@ -410,7 +410,7 @@ pub(crate) fn register_callbacks(
                 }
             };
             let _ = win_utils::hide_window_and_release_surface(frame.window());
-            let spawn_result = slint::spawn_local(run_toolbar_action(
+            let start = run_toolbar_action(
                 SelectionPurpose::Record,
                 rect,
                 None,
@@ -423,7 +423,21 @@ pub(crate) fn register_callbacks(
                 recorder,
                 http,
                 textbox,
-            ));
+            );
+            let toolbar_weak = toolbar.as_weak();
+            let frame_weak = frame.as_weak();
+            let spawn_result = slint::spawn_local(async move {
+                start.await;
+                let (Some(toolbar), Some(frame)) = (toolbar_weak.upgrade(), frame_weak.upgrade())
+                else {
+                    return;
+                };
+                if !toolbar.get_recording() && !toolbar.get_recording_starting() && toolbar.get_frame_mode() {
+                    let _ = frame.show();
+                    #[cfg(target_os = "windows")]
+                    configure_capture_frame_native_window(&frame);
+                }
+            });
             if let Err(error) = spawn_result {
                 set_capture_toolbar_status(&toolbar, format!("Error: {error:?}"));
                 if toolbar.get_frame_mode() {
@@ -431,23 +445,7 @@ pub(crate) fn register_callbacks(
                     #[cfg(target_os = "windows")]
                     configure_capture_frame_native_window(&frame);
                 }
-                return;
             }
-
-            // If FFmpeg fails to start, restore the still-active frame automatically.
-            let toolbar_weak = toolbar.as_weak();
-            let frame_weak = frame.as_weak();
-            slint::Timer::single_shot(Duration::from_millis(750), move || {
-                let (Some(toolbar), Some(frame)) = (toolbar_weak.upgrade(), frame_weak.upgrade())
-                else {
-                    return;
-                };
-                if !toolbar.get_recording() && toolbar.get_frame_mode() {
-                    let _ = frame.show();
-                    #[cfg(target_os = "windows")]
-                    configure_capture_frame_native_window(&frame);
-                }
-            });
         });
     });
 

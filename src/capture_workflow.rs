@@ -1245,8 +1245,8 @@ pub(crate) async fn run_toolbar_action(
                 })
             }
             SelectionPurpose::Record => {
-                if recorder_slot.lock().unwrap().is_some() {
-                    anyhow::bail!("A recording is already in progress");
+                if toolbar.get_recording_starting() || recorder_slot.lock().unwrap().is_some() {
+                    return Ok(String::new());
                 }
                 let path = capture::unique_output_path_in("mp4", Some(configured_folder.as_str()))?;
                 let recording_rect = capture::CaptureRect {
@@ -1259,16 +1259,14 @@ pub(crate) async fn run_toolbar_action(
                         display_recording_border(border, recording_rect);
                     }
                 }
-                let recorder =
-                    match capture::ScreenRecorder::start(recording_rect, path.clone(), 30) {
-                        Ok(recorder) => recorder,
-                        Err(error) => {
-                            if let Some(border) = recording_border_window.as_ref() {
-                                let _ = win_utils::hide_window_and_release_surface(border.window());
-                            }
-                            return Err(error);
-                        }
-                    };
+                toolbar.set_recording_starting(true);
+                let output = path.clone();
+                let startup = tokio::task::spawn_blocking(move || {
+                    capture::ScreenRecorder::start(recording_rect, output, 30)
+                })
+                .await;
+                toolbar.set_recording_starting(false);
+                let recorder = startup.context("Recording startup worker stopped")??;
                 {
                     let mut slot = recorder_slot.lock().unwrap();
                     *slot = Some(recorder);
@@ -1413,7 +1411,7 @@ pub(crate) async fn run_toolbar_action(
                 let _ = win_utils::hide_window_and_release_surface(border.window());
             }
             toolbar.set_recording(false);
-            set_capture_toolbar_status(&toolbar, format!("Error: {error}"));
+            set_capture_toolbar_status(&toolbar, format!("Error: {error:#}"));
         }
         return;
     }
