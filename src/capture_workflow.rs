@@ -572,6 +572,43 @@ pub(crate) fn configure_recording_border_native_window(border: &RecordingBorderW
     });
 }
 
+pub(crate) fn maximized_window_snapshot(
+    state: &AppState,
+    bounds: capture::CaptureRect,
+) -> Option<image::RgbaImage> {
+    // Use the desktop as it appeared before the selector and toolbar changed
+    // visibility. Both the screenshot and DWM bounds are in physical pixels.
+    let pixels = state.selection_screenshot.as_ref()?;
+    let x = u32::try_from(bounds.x.checked_sub(state.selection_origin_x)?).ok()?;
+    let y = u32::try_from(bounds.y.checked_sub(state.selection_origin_y)?).ok()?;
+    let w = u32::try_from(bounds.width).ok()?;
+    let h = u32::try_from(bounds.height).ok()?;
+    if !bounds.valid() || x.checked_add(w)? > pixels.width() || y.checked_add(h)? > pixels.height() {
+        return None;
+    }
+    let stride = pixels.width() as usize * 4;
+    let left = x as usize * 4;
+    let right = left + w as usize * 4;
+    let mut output = Vec::with_capacity((right - left) * h as usize);
+    for row in pixels.as_bytes().chunks_exact(stride).skip(y as usize).take(h as usize) {
+        output.extend_from_slice(&row[left..right]);
+    }
+    image::RgbaImage::from_raw(w, h, output)
+}
+
+fn needs_recording_border(
+    rect: capture::CaptureRect,
+    maximized: bool,
+    monitor: Option<capture::CaptureRect>,
+) -> bool {
+    !maximized && !monitor.is_some_and(|screen| {
+        rect.x <= screen.x
+            && rect.y <= screen.y
+            && rect.x.saturating_add(rect.width) >= screen.x.saturating_add(screen.width)
+            && rect.y.saturating_add(rect.height) >= screen.y.saturating_add(screen.height)
+    })
+}
+
 fn recording_border_bounds(rect: capture::CaptureRect, stroke: f32) -> capture::CaptureRect {
     // Slint draws inside the window. Keep the stroke and one pixel of rounding
     // clearance outside the exact source rectangle read by both ddagrab and GDI.
@@ -791,6 +828,7 @@ pub(crate) fn prepare_selection_window(
     let scale = selection.window().scale_factor().max(1.0);
     // Sampling and display share the same immutable pixels while the selector is open.
     let selection_screenshot = (color_picker_mode
+        || purpose == SelectionPurpose::Capture
         || (!window_mode && purpose != SelectionPurpose::Ruler))
         .then(|| pixel_buffer.clone());
     {
@@ -1267,7 +1305,16 @@ pub(crate) async fn run_toolbar_action(
                     height: rect.height & !1,
                     ..rect
                 };
-                if show_recording_border {
+                if show_recording_border
+                    && needs_recording_border(
+                        rect,
+                        target.is_some_and(capture::WindowTarget::is_maximized),
+                        capture::native_monitor_rect_at_point(
+                            rect.x + rect.width / 2,
+                            rect.y + rect.height / 2,
+                        ),
+                    )
+                {
                     if let Some(border) = recording_border_window.as_ref() {
                         display_recording_border(border, recording_rect);
                     }
@@ -1543,6 +1590,34 @@ mod tests {
         assert_eq!(*preview.get_pixel(4, 4), Rgba([0, 0, 0, 255]));
         assert_eq!(*preview.get_pixel(0, 0), Rgba([15, 23, 42, 255]));
         assert_eq!(*preview.get_pixel(8, 8), Rgba([4, 4, 0, 255]));
+    }
+
+    #[test]
+    fn maximized_snapshot_preserves_client_pixels_and_edges_on_secondary_display() {
+        let source = RgbaImage::from_fn(24, 16, |x, y| Rgba([x as u8, y as u8, 70, 255]));
+        let state = AppState {
+            selection_origin_x: -20,
+            selection_origin_y: -4,
+            selection_scale: 1.5,
+            selection_screenshot: Some(rgba_pixel_buffer(&source)),
+            ..Default::default()
+        };
+        let rect = crate::capture::CaptureRect { x: -18, y: 0, width: 16, height: 10 };
+        let image = super::maximized_window_snapshot(&state, rect).unwrap();
+        assert_eq!(image, image::imageops::crop_imm(&source, 2, 4, 16, 10).to_image());
+        let outside = crate::capture::CaptureRect { x: -21, ..rect };
+        assert!(super::maximized_window_snapshot(&state, outside).is_none());
+    }
+
+    #[test]
+    fn recording_border_is_only_needed_for_non_maximized_partial_areas() {
+        use super::needs_recording_border;
+        use crate::capture::CaptureRect;
+        let screen = CaptureRect { x: -1920, y: 0, width: 1920, height: 1080 };
+        let work = CaptureRect { height: 1040, ..screen };
+        assert!(!needs_recording_border(screen, false, Some(screen)));
+        assert!(!needs_recording_border(work, true, Some(screen)));
+        assert!(needs_recording_border(work, false, Some(screen)));
     }
 
     #[test]

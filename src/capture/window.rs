@@ -139,8 +139,27 @@ pub fn window_target_at_point(_x: i32, _y: i32) -> Option<WindowTarget> {
 
 const WINDOW_CAPTURE_MARGIN: u32 = 3;
 
+impl WindowTarget {
+    pub fn is_maximized(self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsZoomed};
+            self.handle != 0 && unsafe { IsZoomed(HWND(self.handle as _)).as_bool() }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+}
+
 pub fn capture_window(target: WindowTarget) -> Result<RgbaImage> {
     let mut image = capture_area(&target.bounds, &None)?;
+    // Maximized windows have no visible resize frame. A native clipping region
+    // can be empty or exclude the client area, so bypass it before masking.
+    if target.is_maximized() {
+        return Ok(image);
+    }
     #[cfg(target_os = "windows")]
     apply_window_shape(&mut image, target);
     let crop_width = image.width().saturating_sub(WINDOW_CAPTURE_MARGIN * 2);
@@ -189,9 +208,11 @@ fn mask_rounded_corners(image: &mut RgbaImage, width: u32, height: u32, radius: 
 fn apply_window_shape(image: &mut RgbaImage, target: WindowTarget) {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE};
-    use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, GetWindowRgn, PtInRegion};
+    use windows::Win32::Graphics::Gdi::{
+        CreateRectRgn, DeleteObject, GetWindowRgn, PtInRegion, COMPLEXREGION, SIMPLEREGION,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongW, GetWindowRect, IsZoomed, GWL_STYLE, WS_CAPTION, WS_THICKFRAME,
+        GetWindowLongW, GetWindowRect, GWL_STYLE, WS_CAPTION, WS_THICKFRAME,
     };
 
     #[link(name = "user32")]
@@ -215,7 +236,8 @@ fn apply_window_shape(image: &mut RgbaImage, target: WindowTarget) {
         if !region.0.is_null() {
             let kind = GetWindowRgn(window, region);
             let mut rect = RECT::default();
-            let has_region = kind.0 != 0 && GetWindowRect(window, &mut rect).is_ok();
+            let has_region = matches!(kind, SIMPLEREGION | COMPLEXREGION)
+                && GetWindowRect(window, &mut rect).is_ok();
             if has_region {
                 for (x, y, pixel) in image.enumerate_pixels_mut() {
                     if !PtInRegion(
@@ -244,7 +266,6 @@ fn apply_window_shape(image: &mut RgbaImage, target: WindowTarget) {
         )
         .is_err()
             || preference == 1 // DWMWCP_DONOTROUND; also leave pre-Windows 11 unchanged.
-            || IsZoomed(window).as_bool()
         {
             return;
         }

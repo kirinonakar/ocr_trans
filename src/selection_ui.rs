@@ -754,6 +754,11 @@ pub(crate) fn register_callbacks(
         }
 
         let target = target.expect("window target checked above");
+        let snapshot = if purpose == SelectionPurpose::Capture && target.is_maximized() {
+            maximized_window_snapshot(&state_window_selected.lock().unwrap(), target.bounds)
+        } else {
+            None
+        };
         let Some(main) = main_weak_window_selected.upgrade() else {
             return;
         };
@@ -807,7 +812,7 @@ pub(crate) fn register_callbacks(
                         purpose,
                         target.bounds,
                         Some(target),
-                        None,
+                        snapshot,
                         purpose == SelectionPurpose::Record,
                         recording_border,
                         action_main,
