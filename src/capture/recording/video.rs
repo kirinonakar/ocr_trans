@@ -40,14 +40,16 @@ pub(super) fn ddagrab_config(rect: CaptureRect, fps: u32) -> Result<Option<DdaGr
         .iter()
         .map(super::super::desktop::monitor_rect)
         .collect::<Result<Vec<_>>>()?;
-    let Some((enumeration_index, monitor)) = monitor_rects.iter().enumerate().find(|(_, monitor)| {
-        let right = rect.x.saturating_add(rect.width);
-        let bottom = rect.y.saturating_add(rect.height);
-        rect.x >= monitor.x
-            && rect.y >= monitor.y
-            && right <= monitor.x.saturating_add(monitor.width)
-            && bottom <= monitor.y.saturating_add(monitor.height)
-    }) else {
+    let Some((enumeration_index, monitor)) =
+        monitor_rects.iter().enumerate().find(|(_, monitor)| {
+            let right = rect.x.saturating_add(rect.width);
+            let bottom = rect.y.saturating_add(rect.height);
+            rect.x >= monitor.x
+                && rect.y >= monitor.y
+                && right <= monitor.x.saturating_add(monitor.width)
+                && bottom <= monitor.y.saturating_add(monitor.height)
+        })
+    else {
         // One ddagrab source addresses one DXGI output. Keep cross-monitor selections on the
         // existing raw-frame path instead of silently recording the wrong display.
         log::warn!("Recording spans multiple monitors; falling back to raw capture");
@@ -89,7 +91,6 @@ pub(super) fn record_frames(
     rect: CaptureRect,
     interval: Duration,
     stop: Arc<AtomicBool>,
-    paused: Arc<AtomicBool>,
     mut last_frame: Option<Vec<u8>>,
 ) {
     // 매 프레임 Monitor::all()을 호출하면 열거 비용으로 30fps를 못 지켜
@@ -98,35 +99,13 @@ pub(super) fn record_frames(
         xcap::Monitor::all().ok().filter(|m| !m.is_empty());
     let mut next_frame = Instant::now();
     while !stop.load(Ordering::Relaxed) {
-        let is_paused = paused.load(Ordering::Relaxed);
-        if !is_paused {
-            match capture_area(&rect, &cached_monitors) {
-                Ok(image) => {
-                    let bytes = image.as_raw().to_vec();
-                    if stdin.write_all(&bytes).is_err() {
-                        stop.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    last_frame = Some(bytes);
-                }
-                Err(error) => {
-                    log::warn!("Recording frame capture failed: {error:?}");
-                    // 캡처가 느리거나 실패해도 프레임 슬롯을 비우면
-                    // 실제보다 짧은 영상이 되어 빨리감기 재생이 된다.
-                    // 직전 프레임을 복제해 초당 fps를 일정하게 유지한다.
-                    if let Some(prev) = last_frame.as_ref() {
-                        if stdin.write_all(prev).is_err() {
-                            stop.store(true, Ordering::Relaxed);
-                            break;
-                        }
-                    }
-                }
-            }
-        } else if let Some(prev) = last_frame.as_ref() {
-            // 일시정지 중에도 비디오 타임라인은 멈추면 안 된다.
-            // 오디오(무음)는 계속 흐르는데 영상만 멈추면 A/V 길이가 어긋나
-            // aresample 보정으로 소리가 끊기게 되므로 마지막 프레임을 반복한다.
-            if stdin.write_all(prev).is_err() {
+        match capture_area(&rect, &cached_monitors) {
+            Ok(image) => last_frame = Some(image.into_raw()),
+            Err(error) => log::warn!("Recording frame capture failed: {error:?}"),
+        }
+        // Repeat the previous frame only on a transient capture failure.
+        if let Some(frame) = last_frame.as_ref() {
+            if stdin.write_all(frame).is_err() {
                 stop.store(true, Ordering::Relaxed);
                 break;
             }

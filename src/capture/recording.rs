@@ -3,7 +3,9 @@
 mod audio;
 #[cfg(target_os = "windows")]
 mod audio_format;
+mod session;
 mod video;
+pub use session::ScreenRecorder;
 
 #[cfg(target_os = "windows")]
 use self::audio::{capture_wasapi_loopback, prepare_wasapi_input};
@@ -35,12 +37,25 @@ fn ffmpeg_executable(executable: Option<&std::path::Path>) -> std::path::PathBuf
         .unwrap_or_else(|| "ffmpeg".into())
 }
 
+fn ffmpeg_command() -> Command {
+    let mut ffmpeg = Command::new(ffmpeg_executable(std::env::current_exe().ok().as_deref()));
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+
+        // CREATE_NO_WINDOW prevents the console-hosted ffmpeg process from opening a
+        // terminal window while recording from the toolbar.
+        ffmpeg.creation_flags(0x0800_0000);
+    }
+    ffmpeg
+}
+
 /// Lightweight FFmpeg-backed recorder. Windows uses Desktop Duplication with NVENC for normal
 /// single-monitor selections; the raw-frame worker remains as a cross-monitor/non-Windows
 /// fallback. The UI owns the stop/pause handles and recording lifecycle.
-pub struct ScreenRecorder {
+struct Segment {
     stop: Arc<AtomicBool>,
-    paused: Arc<AtomicBool>,
+    has_audio: bool,
     worker: Option<JoinHandle<()>>,
     /// FFmpeg reads video frames from stdin for the GDI path. The ddagrab path captures frames
     /// itself, so stdin is retained here and receives `q` for a graceful MP4 finalization.
@@ -51,7 +66,7 @@ pub struct ScreenRecorder {
     child: Option<Arc<Mutex<Child>>>,
 }
 
-impl ScreenRecorder {
+impl Segment {
     pub fn start(rect: CaptureRect, path: PathBuf, fps: u32) -> Result<Self> {
         match Self::start_with_backend(rect, path.clone(), fps, true) {
             Ok(recorder) => Ok(recorder),
@@ -126,15 +141,7 @@ impl ScreenRecorder {
             }
         };
         let framerate = fps.to_string();
-        let mut ffmpeg = Command::new(ffmpeg_executable(std::env::current_exe().ok().as_deref()));
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-
-            // CREATE_NO_WINDOW prevents the console-hosted ffmpeg process from opening a
-            // terminal window while recording from the toolbar.
-            ffmpeg.creation_flags(0x0800_0000);
-        }
+        let mut ffmpeg = ffmpeg_command();
         ffmpeg.args([
             "-y",
             "-loglevel",
@@ -157,6 +164,10 @@ impl ScreenRecorder {
             );
         } else {
             ffmpeg.args([
+                // A slow desktop read may miss a frame. Keep its timestamp on the
+                // capture clock instead of shortening the video relative to WASAPI.
+                "-use_wallclock_as_timestamps",
+                "1",
                 "-probesize",
                 "32k",
                 "-analyzeduration",
@@ -235,6 +246,12 @@ impl ScreenRecorder {
                 "21",
                 "-b:v",
                 "0",
+                // Drain only frames up to audio EOF, without delayed B frames
+                // spilling into the pause interval.
+                "-bf",
+                "0",
+                "-delay",
+                "0",
             ]);
         } else {
             ffmpeg.args(["-c:v", "libx264", "-preset", "ultrafast"]);
@@ -246,6 +263,9 @@ impl ScreenRecorder {
         #[cfg(target_os = "windows")]
         if audio_input.is_some() {
             ffmpeg.args([
+                "-shortest",
+                "-shortest_buf_duration",
+                "0.5",
                 "-af",
                 "aresample=async=1:min_hard_comp=0.100:first_pts=0",
                 "-ar",
@@ -307,7 +327,10 @@ impl ScreenRecorder {
             }
         };
         let stop = Arc::new(AtomicBool::new(false));
-        let paused = Arc::new(AtomicBool::new(false));
+        #[cfg(target_os = "windows")]
+        let has_audio = audio_input.is_some();
+        #[cfg(not(target_os = "windows"))]
+        let has_audio = false;
         let audio_error = Arc::new(Mutex::new(None));
 
         #[cfg(target_os = "windows")]
@@ -326,20 +349,12 @@ impl ScreenRecorder {
         } else {
             let initial_frame = first_frame.expect("raw capture always has a validated frame");
             let worker_stop = stop.clone();
-            let worker_paused = paused.clone();
             let interval = Duration::from_secs_f64(1.0 / fps as f64);
             let worker = thread::spawn(move || {
                 if stdin.write_all(&initial_frame).is_err() {
                     return;
                 }
-                record_frames(
-                    &mut stdin,
-                    rect,
-                    interval,
-                    worker_stop,
-                    worker_paused,
-                    Some(initial_frame),
-                )
+                record_frames(&mut stdin, rect, interval, worker_stop, Some(initial_frame))
             });
             (Some(worker), None)
         };
@@ -374,7 +389,7 @@ impl ScreenRecorder {
 
         Ok(Self {
             stop,
-            paused,
+            has_audio,
             worker,
             control_stdin,
             audio_worker,
@@ -384,18 +399,16 @@ impl ScreenRecorder {
         })
     }
 
-    pub fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::Relaxed);
-    }
-
     pub fn stop(mut self) -> Result<()> {
         self.stop.store(true, Ordering::Relaxed);
 
-        // ddagrab has no raw-video stdin to close. Ask FFmpeg to stop through its normal console
-        // control path so it writes the MP4 trailer instead of leaving an unplayable file.
-        if let Some(mut stdin) = self.control_stdin.take() {
-            let _ = stdin.write_all(b"q\n");
-            let _ = stdin.flush();
+        // With loopback, closing the PCM stream lets -shortest drain both encoders.
+        // Sending q immediately can discard the last buffered audio packets.
+        if !self.has_audio {
+            if let Some(mut stdin) = self.control_stdin.take() {
+                let _ = stdin.write_all(b"q\n");
+                let _ = stdin.flush();
+            }
         }
 
         // A blocked pipe write can otherwise keep a worker alive forever if FFmpeg exited early
@@ -426,6 +439,17 @@ impl ScreenRecorder {
         }
         if let Some(audio_worker) = self.audio_worker.take() {
             let _ = audio_worker.join();
+        }
+        if let (Some(mut stdin), Some(child)) = (self.control_stdin.take(), child.as_ref()) {
+            for _ in 0..100 {
+                if !matches!(child.lock().unwrap().try_wait(), Ok(None)) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            if matches!(child.lock().unwrap().try_wait(), Ok(None)) {
+                let _ = stdin.write_all(b"q\n");
+            }
         }
         stop_watchdog.store(true, Ordering::Relaxed);
         if let Some(watchdog) = watchdog {
@@ -466,7 +490,7 @@ impl ScreenRecorder {
     }
 }
 
-impl Drop for ScreenRecorder {
+impl Drop for Segment {
     fn drop(&mut self) {
         // Keep an unexpected drop from orphaning FFmpeg. The normal UI stop path still performs
         // the graceful flush in `stop`; this is only the emergency cleanup path.
@@ -499,7 +523,7 @@ fn recording_smoke() -> Result<()> {
             )?;
             eprintln!(
                 "size={width}x{height}, ddagrab={}, started at {:?}",
-                recorder.control_stdin.is_some(),
+                recorder.hardware(),
                 start.elapsed()
             );
             thread::sleep(Duration::from_millis(1800));

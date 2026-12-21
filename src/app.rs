@@ -167,6 +167,7 @@ pub(crate) async fn run(
         overlay_window.as_weak(),
         textbox_window.as_weak(),
         selection_window.as_weak(),
+        recording_border_window.as_weak(),
     );
 
     // Slint refreshes hover only on pointer moves, so the overlay's close button follows the real

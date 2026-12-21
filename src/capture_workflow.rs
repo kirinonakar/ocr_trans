@@ -328,6 +328,7 @@ pub(crate) fn start_overlay_topmost_guard(
     overlay: slint::Weak<OverlayWindow>,
     textbox: slint::Weak<TextboxWindow>,
     selection: slint::Weak<SelectionWindow>,
+    recording_border: slint::Weak<RecordingBorderWindow>,
 ) -> slint::Timer {
     let timer = slint::Timer::default();
     timer.start(
@@ -342,6 +343,10 @@ pub(crate) fn start_overlay_topmost_guard(
             {
                 reassert_topmost(selection.window(), true);
                 return;
+            }
+            if let Some(border) = recording_border.upgrade().filter(|b| b.window().is_visible()) {
+                // Other topmost windows can cover the border without clearing WS_EX_TOPMOST.
+                reassert_topmost(border.window(), true);
             }
             let overlay = overlay.upgrade().filter(|window| window.window().is_visible());
             let textbox = textbox.upgrade().filter(|window| window.window().is_visible());
@@ -569,6 +574,7 @@ pub(crate) fn configure_recording_border_native_window(border: &RecordingBorderW
         win_utils::set_click_through(hwnd, true);
         win_utils::set_exclude_from_capture(hwnd);
         win_utils::disable_window_transitions(hwnd);
+        win_utils::set_topmost(hwnd);
     });
 }
 

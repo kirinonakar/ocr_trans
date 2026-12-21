@@ -31,6 +31,7 @@ export component CaptureToolbarWindow inherits Window {
     in-out property <bool> recording: false;
     in-out property <bool> recording_starting: false;
     in-out property <bool> recording_paused: false;
+    in-out property <bool> recording_transition: false;
     in-out property <bool> textbox_visible: false;
     in-out property <bool> dark_theme: false;
     in-out property <string> recording_elapsed: "00:00";
@@ -477,7 +478,7 @@ export component CaptureToolbarWindow inherits Window {
                     width: 12px;
                     height: 12px;
                     border-radius: 6px;
-                    background: #c42b1c;
+                    background: recording_paused ? #f59e0b : #c42b1c;
                 }
             }
             Text {
@@ -510,6 +511,13 @@ export component CaptureToolbarWindow inherits Window {
                     tooltip_visibility_changed(value);
                 }
                 pressed => { stop_recording_clicked(); }
+            }
+            if (recording_transition || recording_paused) : Text {
+                text: recording_transition ? (recording_paused ? "Resuming…" : "Pausing…")
+                    : (status_text != "" ? status_text : "Paused");
+                color: dark_theme ? #f8fafc : #111827;
+                vertical-alignment: center;
+                overflow: elide;
             }
             }
         }

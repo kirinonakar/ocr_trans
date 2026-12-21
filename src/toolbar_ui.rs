@@ -663,27 +663,53 @@ pub(crate) fn register_callbacks(
         let Some(toolbar) = toolbar_weak_pause.upgrade() else {
             return;
         };
-        let paused = {
-            let mut state = state_pause.lock().unwrap();
-            if !state.recording {
-                return;
-            }
-            if state.recording_paused {
-                if let Some(paused_at) = state.recording_paused_at.take() {
-                    state.recording_paused_total += paused_at.elapsed();
-                }
-                state.recording_paused = false;
-                false
-            } else {
-                state.recording_paused_at = Some(Instant::now());
-                state.recording_paused = true;
-                true
-            }
-        };
-        if let Some(recorder) = recorder_pause.lock().unwrap().as_ref() {
-            recorder.set_paused(paused);
+        if toolbar.get_recording_transition() {
+            return;
         }
-        toolbar.set_recording_paused(paused);
+        let Some(session) = state_pause.lock().unwrap().recording_started_at else {
+            return;
+        };
+        let paused = !toolbar.get_recording_paused();
+        let changed_at = Instant::now();
+        toolbar.set_recording_transition(true);
+        set_capture_toolbar_status(&toolbar, String::new());
+        let toolbar = toolbar.as_weak();
+        let state = state_pause.clone();
+        let slot = recorder_pause.clone();
+        // Finalizing an MP4 or opening NVENC can take time. Serialize against Stop
+        // and ignore completions from a recording that has already been closed.
+        std::thread::spawn(move || {
+            let result = {
+                let mut slot = slot.lock().unwrap();
+                if state.lock().unwrap().recording_started_at != Some(session) {
+                    return;
+                }
+                let Some(recorder) = slot.as_mut() else { return };
+                recorder.set_paused(paused)
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(toolbar) = toolbar.upgrade() else { return };
+                let mut guard = state.lock().unwrap();
+                if guard.recording_started_at != Some(session) {
+                    return;
+                }
+                // A failed resume leaves the completed clips paused and retryable.
+                let paused = paused || result.is_err();
+                if paused {
+                    guard.recording_paused_at.get_or_insert(changed_at);
+                } else if let Some(start) = guard.recording_paused_at.take() {
+                    guard.recording_paused_total += changed_at.saturating_duration_since(start);
+                }
+                guard.recording_paused = paused;
+                drop(guard);
+                toolbar.set_recording_paused(paused);
+                toolbar.set_recording_transition(false);
+                if let Err(error) = result {
+                    log::error!("Recording pause/resume failed: {error:#}");
+                    set_capture_toolbar_status(&toolbar, format!("Error: {error}"));
+                }
+            });
+        });
     });
 
     let toolbar_weak_stop_recording = capture_toolbar.as_weak();
@@ -717,6 +743,7 @@ pub(crate) fn register_callbacks(
             let _ = win_utils::hide_window_and_release_surface(border.window());
         }
         toolbar.set_recording(false);
+        toolbar.set_recording_transition(false);
         toolbar.set_recording_paused(false);
         let result = recorder.stop();
         match result {
